@@ -6,10 +6,11 @@
 ## Положительный и граничный случаи
 
 1. **Известный лаг 7 и неизвестный лаг 6.** В [test_analysis.py](../../../tests/test_analysis.py) тест
-   `test_strict_known_lag_accepts_near_duplicate_when_bypass_is_not_smooth` сравнивает исходную позицию 1 с повтором
-   в позиции 8: ветка `strict-known-lag` принимает его при неплавном обходе. Тест
-   `test_strict_similarity_does_not_override_unknown_lag` переносит исходную позицию на 2; повтор в позиции 8
-   больше не принимается. Контракт: [ANA-003](../../specs/frame-analysis/spec.md).
+   `test_strict_known_lag_accepts_near_duplicate_when_bypass_is_not_smooth` сравнивает позиции 1 и 8.
+   Миниатюры совпадают, D=0, различий в хешах нет. Оба скачка A=100 и B=200 больше порога 3.
+   Обход неплавный, поскольку C=100 ≥ 0,75×min(100, 200)=75. При лаге 8−1=7 срабатывает строгая ветка
+   `strict-known-lag`. В `test_strict_similarity_does_not_override_unknown_lag` совпадающий кадр находится
+   в позиции 2. При том же обходе лаг 8−2=6 даёт отказ по [ANA-003](../../specs/frame-analysis/spec.md).
 
 2. **Отказ второй операции первой фазы.** В [test_renamer.py](../../../tests/test_renamer.py) тест
    `test_failure_during_first_phase_rolls_back` подменяет второе перемещение ошибкой `OSError`.
@@ -18,13 +19,14 @@
 
 ## Отвергаемые случаи
 
-3. **Несвязанный обратный CSV.** В [test_workflow_artifacts.py](../../../tests/test_workflow_artifacts.py) тесты
-   `test_undo_pair_without_journal_is_ignored` и `test_authoritative_sort_does_not_fall_back_to_orphan_undo`
-   не допускают пересборку по обратному CSV без соответствующего журнала.
+3. **Несвязанный обратный CSV.** В [test_workflow_artifacts.py](../../../tests/test_workflow_artifacts.py) тест
+   `test_undo_pair_without_journal_is_ignored` исключает отмену и пересборку по обратному CSV без журнала.
+   В `test_authoritative_sort_does_not_fall_back_to_orphan_undo` для отмены выбирается CSV из журнала
+   завершённой сортировки, даже если есть более новый несвязанный CSV.
    Связь отмены задаёт [REN-005](../../specs/rename-transactions/spec.md), готовность каталога —
    [WEB-004](../../specs/local-web-workflow/spec.md).
 
-4. **Файл MP4 существует, но аудиоданные или последний интервал потеряны.**
+4. **Потеря аудиокадров или длительности последнего кадра.**
    В [test_video.py](../../../tests/test_video.py) тесты `test_output_verification_rejects_lost_audio_frames`
    и `test_output_verification_rejects_collapsed_last_frame_duration` отклоняют соответствующие нарушения.
    Контракты: [VID-003/006](../../specs/video-rebuild/spec.md).
@@ -34,7 +36,7 @@
 5. **Синтетический VFR-результат с настоящим FFmpeg.**
    В [test_video.py](../../../tests/test_video.py) тест `test_real_ffmpeg_rebuilds_small_video` использует
    изображения 96×64 и AAC в `tmp_path`. Ожидаются четыре кадра, `audio_copied=True`, последний интервал
-   0.120000 с, общая длительность 0.480000 с и непустой новый MP4.
+   0.120000 с, длительность видеоряда 0.480000 с и непустой новый MP4.
    Тест входит в общий pytest и запускает реальные процессы. Если FFmpeg или ffprobe отсутствует, он получает
    `SKIPPED`; это не подтверждает пересборку. Контракт: [VID-001…007](../../specs/video-rebuild/spec.md).
 
@@ -49,4 +51,36 @@
    В [test_web_app.py](../../../tests/test_web_app.py) тест `test_sqlite_is_enabled_only_for_explicit_web_runtime`
    сначала проверяет отсутствие файла БД без явного режима веб-запуска. Затем явный запуск восстанавливает задачу
    со статусом `interrupted` и подключает хранилище; после завершения сессии хранилище освобождено.
+   В том же файле `test_sse_replays_events_and_honors_cursor` при `cursor=0` получает первое событие и `done`.
+   Если курсор равен номеру последнего события завершённой задачи, ответ имеет код 200 и пустое тело.
    Контракт: [WEB-006](../../specs/local-web-workflow/spec.md#requirement-web-006-sse-и-ограниченная-история).
+
+8. **Прямое переименование по устаревшему плану.**
+   В [test_web_app.py](../../../tests/test_web_app.py) тест
+   `test_direct_rename_rejects_stale_algorithm_without_changing_frames` передаёт согласованный план версии
+   `local-return-v1` в подтверждённый `POST /api/rename`. Принятая задача получает `failed`; имена и хеши JPEG
+   сохраняются, журнал и обратный CSV не создаются. В [test_renamer.py](../../../tests/test_renamer.py)
+   `test_plan_algorithm_is_checked_before_transaction` проверяет тот же отказ при предварительном просмотре
+   и применении для устаревшей, отсутствующей и некорректной версии. Контракты:
+   [REN-002](../../specs/rename-transactions/spec.md), [WEB-004](../../specs/local-web-workflow/spec.md).
+
+9. **Следующая совместимая аудиодорожка с настоящим FFmpeg.**
+   В [test_video.py](../../../tests/test_video.py) тест `test_real_ffmpeg_selects_later_aac_from_mov_named_mp4`
+   создаёт синтетический MOV с расширением `.mp4`: первая дорожка PCM μ-law длится 0,8 с, следующая AAC и четыре
+   видеокадра — 0,16 с. Результат содержит AAC выбранного потока с тем же числом аудиокадров и сэмплов; длительность
+   проверяется как 0,16 с с допуском 0,025 с, исходный файл сохраняется. Этот тест требует установленных FFmpeg
+   и ffprobe; их отсутствие означает `SKIPPED`, а не подтверждённую пересборку.
+   `test_inconsistent_aac_timestamps_trigger_sample_preserving_normalization` отдельно проверяет нормализацию
+   выбранной AAC-дорожки с индексом 3 при неподдерживаемой первой.
+   В `test_audio_probe_failure_does_not_skip_to_another_track` ошибка запуска, ошибка чтения или истечение
+   времени ожидания останавливает выбор после одной попытки. В `test_selected_audio_duration_excludes_discarded_track`
+   отсчёт в контейнере начинается на отметке 10 с, видеоряд длится 2 с, выбранная дорожка начинается на отметке
+   11 с и длится 3 с. Ожидаемая длительность равна `max(2, 11 + 3 − 10) = 4` с. Длительность контейнера 60 с
+   с учётом отброшенной дорожки на расчёт не влияет. Контракты:
+   [VID-005/006](../../specs/video-rebuild/spec.md).
+
+10. **Полная диагностика длительности.**
+    В [test_video.py](../../../tests/test_video.py) тест
+    `test_duration_errors_include_actual_expected_delta_and_tolerance` проверяет сообщения о сокращённом
+    последнем кадре и увеличенной длительности видеоряда: фактическое и ожидаемое значения, абсолютную разницу
+    и допуск в секундах. Контракт: [VID-008](../../specs/video-rebuild/spec.md).
