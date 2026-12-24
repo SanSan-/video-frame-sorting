@@ -159,7 +159,8 @@ class SQLiteJobStore:
             self._ensure_open()
             if limit == 0:
                 return []
-            query = "SELECT * FROM jobs ORDER BY updated_at DESC, job_id DESC"
+            # UPSERT сохраняет rowid. Обновление состояния не меняет очередность запусков.
+            query = "SELECT * FROM jobs ORDER BY rowid DESC"
             parameters: tuple[int, ...] = ()
             if limit is not None:
                 query += " LIMIT ?"
@@ -175,7 +176,7 @@ class SQLiteJobStore:
         recovered: list[str] = []
         with self._lock, self._transaction():
             rows = self._connection.execute(
-                "SELECT * FROM jobs WHERE terminal = 0 ORDER BY created_at, job_id"
+                "SELECT * FROM jobs WHERE terminal = 0 ORDER BY rowid"
             ).fetchall()
             for row in rows:
                 snapshot = _json_object(str(row["snapshot_json"]), _JOB_SNAPSHOT_LABEL)
@@ -282,9 +283,6 @@ class SQLiteJobStore:
                 """
             )
             self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS jobs_updated_idx ON jobs(updated_at DESC, job_id DESC)"
-            )
-            self._connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS job_events (
                     job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
@@ -361,15 +359,15 @@ class SQLiteJobStore:
         )
 
     def _prune_jobs(self) -> None:
-        excess = int(self._connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]) - self.max_jobs
-        if excess <= 0:
-            return
-        rows = self._connection.execute(
-            "SELECT job_id FROM jobs WHERE active=0 ORDER BY updated_at, job_id LIMIT ?",
-            (excess,),
-        ).fetchall()
-        self._connection.executemany(
-            "DELETE FROM jobs WHERE job_id=?", [(str(row["job_id"]),) for row in rows]
+        # Единственная активная задача запущена последней. У более ранней задачи
+        # признак active мог сохраниться после отказа записи завершения.
+        self._connection.execute(
+            """
+            DELETE FROM jobs WHERE rowid IN (
+                SELECT rowid FROM jobs ORDER BY rowid DESC LIMIT -1 OFFSET ?
+            )
+            """,
+            (self.max_jobs,),
         )
 
     @contextmanager

@@ -14,6 +14,7 @@ from collections import deque
 from collections.abc import Generator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, is_dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Annotated, Any, Literal, Mapping
 from urllib.parse import urlsplit
@@ -21,13 +22,14 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, BeforeValidator
 
 from frame_sorter import __version__
 from frame_sorter.exceptions import ValidationError
 from frame_sorter.io_utils import PlanExpectation, output_name_occupied, resolve_output_name
 from frame_sorter.logging_utils import WEB_RUNTIME_LOGGING_ENV, setup_web_logging
 from frame_sorter.web.job_store import (
+    DEFAULT_MAX_JOBS as MAX_JOBS,
     DEFAULT_MAX_LOG_LINES,
     RECOVERY_EVENT_ID,
     JobLog,
@@ -47,7 +49,6 @@ PROJECT_ROOT = ROOT_DIR.parents[1]
 DEFAULT_JOB_DB = PROJECT_ROOT / "resources" / "state" / "jobs.sqlite3"
 SERVICE_MODULE = "frame_sorter.service"
 TERMINAL_STATUSES = frozenset({"completed", "failed", "interrupted"})
-MAX_JOBS = 16
 LOG_HISTORY_LIMIT = DEFAULT_MAX_LOG_LINES
 EVENT_HISTORY_LIMIT = 2_000
 DIAGNOSTIC_HISTORY_LIMIT = 50
@@ -66,11 +67,16 @@ class FolderRequest(BaseModel):
     output_csv: str | None = None
 
 
-class RenameRequest(FolderRequest):
+class ConfirmedRequest(FolderRequest):
+    """Только логическое true в JSON подтверждает изменение файлов."""
+
+    confirm: Annotated[bool, BeforeValidator(lambda value: value is True)] = False
+
+
+class RenameRequest(ConfirmedRequest):
     """Явно подтверждённое применение созданного CSV."""
 
     csv_path: str | None = None
-    confirm: bool = False
 
 
 class VideoPickRequest(BaseModel):
@@ -80,18 +86,15 @@ class VideoPickRequest(BaseModel):
     folder: str | None = None
 
 
-class RebuildRequest(FolderRequest):
+class RebuildRequest(ConfirmedRequest):
     """Параметры подтверждённой сборки нового MP4."""
 
     original_video: str | None = None
     output_video: str | None = None
-    confirm: bool = False
 
 
-class UndoRequest(FolderRequest):
-    """Явно подтверждённое восстановление исходных имён из undo CSV."""
-
-    confirm: bool = False
+class UndoRequest(ConfirmedRequest):
+    """Явно подтверждённое восстановление исходных имён из обратного CSV."""
 
 
 class ServiceAdapter:
@@ -147,7 +150,6 @@ _picker_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
 _job_conditions: dict[str, threading.Condition] = {}
 _active_job_id: str | None = None
-_last_job_id: str | None = None
 _workers: dict[str, threading.Thread] = {}
 _job_store: SQLiteJobStore | None = None
 
@@ -326,14 +328,13 @@ def rebuild(payload: RebuildRequest) -> dict[str, Any]:
         raise HTTPException(400, "Для сборки MP4 требуется явное подтверждение.")
     folder = _folder_from(payload)
     try:
-        undo_csv, expected = select_undo_plan(folder)
-    except WorkflowArtifactError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    original_video = _optional_source_video(payload.original_video)
-    try:
         output_video = _optional_output_video(payload.output_video)
+        undo_csv, expected = select_undo_plan(folder)
+        original_video = _optional_source_video(payload.original_video)
         if output_video is not None and output_name_occupied(output_video):
             raise HTTPException(409, f"Выходной файл уже существует: {output_video}")
+    except WorkflowArtifactError as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ValidationError as exc:
         raise HTTPException(400, str(exc)) from exc
     return _start_job(
@@ -351,7 +352,7 @@ def rebuild(payload: RebuildRequest) -> dict[str, Any]:
 @app.get("/api/active-job")
 def active_job() -> dict[str, Any]:
     with _state_lock:
-        job_id = _active_job_id or _last_job_id
+        job_id = _active_job_id or next(reversed(_jobs), None)
         if job_id is None:
             return {"active": False, "terminal": False, "rebuild_ready": False}
         return _job_snapshot(_jobs[job_id])
@@ -362,11 +363,7 @@ def list_jobs(
     limit: Annotated[int, Query(ge=1, le=100)] = MAX_JOBS,
 ) -> dict[str, Any]:
     with _state_lock:
-        tasks = sorted(
-            _jobs.values(),
-            key=lambda task: (float(task["updated_at"]), str(task["job_id"])),
-            reverse=True,
-        )[:limit]
+        tasks = islice(reversed(_jobs.values()), limit)
         return {"jobs": [_job_summary(task) for task in tasks]}
 
 
@@ -410,7 +407,7 @@ def _start_job(
     target: Any,
     *arguments: Path | PlanExpectation | None,
 ) -> dict[str, Any]:
-    global _active_job_id, _last_job_id
+    global _active_job_id
     with _state_lock:
         if _active_job_id is not None:
             raise HTTPException(409, "Другая задача уже выполняется.")
@@ -456,7 +453,6 @@ def _start_job(
         _job_conditions[job_id] = threading.Condition(_state_lock)
         _workers[job_id] = worker
         _active_job_id = job_id
-        _last_job_id = job_id
         logger.info("Задача %s поставлена в очередь: операция=%s.", job_id, kind)
         return _job_snapshot(task)
 
@@ -815,10 +811,6 @@ def _record_events_locked(
 
 def _get_job_locked(job_id: str) -> dict[str, Any]:
     selected = _jobs.get(job_id)
-    if selected is None and _job_store is not None:
-        persisted = _job_store.load(job_id)
-        if persisted is not None:
-            selected = _hydrate_job_locked(persisted)
     if selected is None:
         raise HTTPException(404, "Задача не найдена.")
     return selected
@@ -848,24 +840,11 @@ def _hydrate_job_locked(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _prune_jobs_locked() -> None:
-    global _last_job_id
-    if len(_jobs) < MAX_JOBS:
-        return
-    terminal = sorted(
-        (task for task in _jobs.values() if task.get("terminal")),
-        key=lambda task: (float(task["updated_at"]), str(task["job_id"])),
-    )
-    while len(_jobs) >= MAX_JOBS and terminal:
-        job_id = str(terminal.pop(0)["job_id"])
-        _jobs.pop(job_id, None)
-        _job_conditions.pop(job_id, None)
-    if _last_job_id not in _jobs:
-        completed = [task for task in _jobs.values() if task.get("terminal")]
-        _last_job_id = (
-            str(max(completed, key=lambda task: float(task["updated_at"]))["job_id"])
-            if completed
-            else None
-        )
+    # Под блокировкой после успешного запуска здесь остаются только предыдущие задачи.
+    while len(_jobs) >= MAX_JOBS:
+        oldest = next(iter(_jobs))
+        del _jobs[oldest]
+        _job_conditions.pop(oldest, None)
 
 
 def _iter_sse(job_id: str, after_event_id: int) -> Iterable[str]:
@@ -979,7 +958,7 @@ def _job_database_path() -> Path:
 
 
 def _open_runtime_store() -> None:
-    global _job_store, _active_job_id, _last_job_id
+    global _job_store, _active_job_id
     store = SQLiteJobStore(_job_database_path())
     try:
         recovered = store.recover_interrupted()
@@ -994,11 +973,9 @@ def _open_runtime_store() -> None:
             _job_conditions.clear()
             _workers.clear()
             _active_job_id = None
-            _last_job_id = None
+            # Единственное окно истории, от старых запусков к новым. Запросы не расширяют его.
             for snapshot in reversed(snapshots):
                 _hydrate_job_locked(snapshot)
-            if snapshots:
-                _last_job_id = str(snapshots[0]["job_id"])
         if recovered:
             logger.warning(
                 "После перезапуска отмечено прерванных задач: %d.", len(recovered)
@@ -1085,6 +1062,8 @@ def _optional_source_video(raw: str | None) -> Path | None:
 def _optional_output_video(raw: str | None) -> Path | None:
     if not raw or not raw.strip():
         return None
+    if "\x00" in raw:
+        raise HTTPException(400, "Путь результата содержит нулевой символ.")
     path = resolve_output_name(Path(raw).expanduser())
     if path.suffix.casefold() != ".mp4":
         raise HTTPException(400, "Выходной файл должен иметь расширение .mp4.")

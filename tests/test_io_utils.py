@@ -17,6 +17,19 @@ def test_unicode_directory_and_continuous_indices(frame_directory: Path) -> None
     assert sequence.target_names[0] == "VID_20260813_120000_00000.jpg"
 
 
+@pytest.mark.parametrize(("source_width", "target_width"), [(1, 2), (3, 3)])
+def test_numeric_pattern_uses_common_sufficient_width(
+    tmp_path: Path, source_width: int, target_width: int
+) -> None:
+    for digit in "0123456789١":
+        (tmp_path / f"cam_{digit.zfill(source_width)}.jpg").touch()
+
+    sequence = validate_frames_directory(tmp_path)
+
+    assert sequence.naming_mode == "preserved-numeric-pattern"
+    assert sequence.target_names == tuple(f"cam_{i:0{target_width}d}.jpg" for i in range(11))
+
+
 def test_index_gap_is_supported_by_natural_order(frame_directory: Path) -> None:
     (frame_directory / "VID_20260813_120000_00005.jpg").rename(
         frame_directory / "VID_20260813_120000_00020.jpg"

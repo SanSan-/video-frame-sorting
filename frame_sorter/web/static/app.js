@@ -59,7 +59,7 @@ const state = {
   busy: false,
   refreshing: false,
   pathPickerBusy: false,
-  refreshGeneration: 0,
+  selectionGeneration: 0,
   lastRefreshedFolder: "",
   currentJob: null,
   subscription: null,
@@ -288,6 +288,19 @@ function showError(error) {
   renderWorkflow();
 }
 
+// Каждая проверка привязана к действию, даже если пользователь вернулся к тому же пути.
+async function currentResponse(request) {
+  state.selectionGeneration += 1;
+  const generation = state.selectionGeneration;
+  try {
+    const result = await request;
+    if (generation === state.selectionGeneration) return result ?? {};
+  } catch (error) {
+    if (generation === state.selectionGeneration) throw error;
+  }
+  return null;
+}
+
 async function refreshWorkflow(options = {}) {
   const selectedFolder = folderPath();
   if (!selectedFolder) {
@@ -295,10 +308,6 @@ async function refreshWorkflow(options = {}) {
     clearWorkflow(false);
     return false;
   }
-  const generation = state.refreshGeneration + 1;
-  state.refreshGeneration = generation;
-  const isCurrent = () => generation === state.refreshGeneration
-    && pathKey(selectedFolder) === pathKey(folderPath());
   state.refreshing = true;
   renderWorkflow();
   if (!options.silent) appendLog("Проверяю артефакты выбранного каталога.");
@@ -306,25 +315,16 @@ async function refreshWorkflow(options = {}) {
     setTerminalState("running");
     setJobProgress(0, "Проверяются результаты предыдущих этапов.");
   }
-  try {
-    const result = await post("/api/refresh", {folder: selectedFolder});
-    if (!isCurrent()) return false;
-    applyWorkflowPayload(result);
-    if (!options.preserveStatus) {
-      setTerminalState("idle");
-      setJobProgress(0, "Состояние каталога обновлено.");
-    }
-    if (!options.silent) appendLog("Состояние этапов обновлено по найденным артефактам.");
-    return true;
-  } catch (error) {
-    if (!isCurrent()) return false;
-    throw error;
-  } finally {
-    if (isCurrent()) {
-      state.refreshing = false;
-      renderWorkflow();
-    }
+  const result = await currentResponse(post("/api/refresh", {folder: selectedFolder}));
+  if (!result) return false;
+  state.refreshing = false;
+  applyWorkflowPayload(result);
+  if (!options.preserveStatus) {
+    setTerminalState("idle");
+    setJobProgress(0, "Состояние каталога обновлено.");
   }
+  if (!options.silent) appendLog("Состояние этапов обновлено по найденным артефактам.");
+  return true;
 }
 
 async function runRefresh(options = {}) {
@@ -342,22 +342,20 @@ async function pickFolder() {
   setTerminalState("running");
   setJobProgress(0, "Ожидается выбор каталога.");
   appendLog("Открываю системный диалог выбора каталога.");
-  try {
-    const result = await post("/api/pick");
-    if (!result.folder) {
-      setTerminalState("idle");
-      setJobProgress(0, "Выбор каталога отменён.");
-      appendLog("Выбор каталога отменён.");
-      return;
-    }
-    folderInput.value = String(result.folder);
-    clearWorkflow(true);
-    if (result.workflow) applyWorkflowPayload(result);
-  } finally {
-    state.refreshing = false;
+  const result = await currentResponse(post("/api/pick"));
+  if (!result) return;
+  state.refreshing = false;
+  if (!result.folder) {
+    setTerminalState("idle");
+    setJobProgress(0, "Выбор каталога отменён.");
+    appendLog("Выбор каталога отменён.");
     renderWorkflow();
+    return;
   }
-  await refreshWorkflow({silent: true});
+  folderInput.value = String(result.folder);
+  clearWorkflow(true);
+  if (result.workflow) applyWorkflowPayload(result);
+  if (!await refreshWorkflow({silent: true})) return;
   setTerminalState("idle");
   setJobProgress(0, "Каталог выбран, артефакты проверены.");
   appendLog("Каталог выбран, состояние этапов обновлено.");
@@ -367,17 +365,15 @@ async function chooseVideo(kind, target) {
   if (state.busy || state.refreshing || state.pathPickerBusy) return;
   state.pathPickerBusy = true;
   updateInteractionState();
-  try {
-    const result = await post("/api/pick-video", {kind, folder: folderPath()});
-    if (result.path) {
-      target.value = String(result.path);
-      const message = kind === "source" ? "Исходный MP4 выбран." : "Выходной MP4 выбран.";
-      statusNode.textContent = message;
-      appendLog(message);
-    }
-  } finally {
-    state.pathPickerBusy = false;
-    updateInteractionState();
+  const result = await currentResponse(post("/api/pick-video", {kind, folder: folderPath()}));
+  if (!result) return;
+  state.pathPickerBusy = false;
+  updateInteractionState();
+  if (result.path) {
+    target.value = String(result.path);
+    const message = kind === "source" ? "Исходный MP4 выбран." : "Выходной MP4 выбран.";
+    statusNode.textContent = message;
+    appendLog(message);
   }
 }
 
@@ -496,6 +492,7 @@ function connectEventStream() {
 
 async function startJob(path, payload, message) {
   if (state.busy || state.refreshing || state.pathPickerBusy) return;
+  state.selectionGeneration += 1;
   closeEventStream();
   state.busy = true;
   state.refreshedTerminalJobId = null;
@@ -577,13 +574,15 @@ rebuildButton.addEventListener("click", () => {
 });
 
 folderInput.addEventListener("input", () => {
-  if (pathKey(folderPath()) !== state.lastRefreshedFolder) {
-    state.refreshGeneration += 1;
+  const selected = folderPath();
+  if (!selected || pathKey(selected) !== state.lastRefreshedFolder) {
+    state.selectionGeneration += 1;
     state.refreshing = false;
+    state.pathPickerBusy = false;
     clearWorkflow(true);
     if (!state.busy) {
       setTerminalState("idle");
-      setJobProgress(0, folderPath() ? "Путь изменён, ожидается проверка артефактов." : "Готово к работе.");
+      setJobProgress(0, selected ? "Путь изменён, ожидается проверка артефактов." : "Готово к работе.");
     }
   }
 });
@@ -629,7 +628,7 @@ window.addEventListener("pageshow", () => {
 async function initialize() {
   renderWorkflow();
   setTerminalState("idle");
-  const job = await requestJson("/api/active-job");
+  const job = await currentResponse(requestJson("/api/active-job"));
   if (!job?.job_id) return;
   if (job.folder) {
     folderInput.value = String(job.folder);

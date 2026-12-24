@@ -53,6 +53,28 @@ def test_roundtrip_unicode_and_bounded_history(tmp_path: Path) -> None:
         store.close()
 
 
+def test_existing_history_keeps_insertion_order_when_recovered(tmp_path: Path) -> None:
+    database = tmp_path / "existing.sqlite3"
+    oldest = _snapshot("c" * 32, active=True, terminal=False, updated=40.0)
+    latest = _snapshot("b" * 32, active=False, terminal=True, updated=20.0)
+    with closing(SQLiteJobStore(database, max_jobs=2)) as store:
+        store.save(oldest, [(1, {"type": "job", "status": "running"})])
+        store.save(latest, [(1, {"type": "done", "status": "completed"})])
+        # Повторное сохранение более ранней задачи не означает нового запуска.
+        store.save({**oldest, "updated_at": 50.0})
+        assert [job["job_id"] for job in store.list()] == [latest["job_id"], oldest["job_id"]]
+
+    with closing(SQLiteJobStore(database, max_jobs=2)) as store:
+        assert store.recover_interrupted() == [oldest["job_id"]]
+        assert [job["job_id"] for job in store.list(limit=1)] == [latest["job_id"]]
+        assert store.load(oldest["job_id"])["status"] == "interrupted"
+        newest = _snapshot("a" * 32, active=False, terminal=True, updated=20.0)
+        store.save(newest)
+        assert store.load(oldest["job_id"]) is None
+        assert [job["job_id"] for job in store.list()] == [newest["job_id"], latest["job_id"]]
+        assert store.load(latest["job_id"])["events"][0]["event"]["type"] == "done"
+
+
 def test_recovery_terminalizes_active_job_once(tmp_path: Path) -> None:
     database = tmp_path / "jobs.sqlite3"
     store = SQLiteJobStore(database)

@@ -7,9 +7,10 @@ import json
 import os
 import re
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Literal, Mapping
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
 
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.models import FrameEntry, FrameSequence
@@ -227,7 +228,9 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(
+    path: Path, text: str, *, on_stage: Callable[[Path, Path, int], None] | None = None
+) -> None:
     """Атомарно записывает UTF-8 без BOM в каталог назначения."""
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -235,22 +238,36 @@ def atomic_write_text(path: Path, text: str) -> None:
     )
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except Exception:
         try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+            if on_stage is not None:
+                on_stage(temporary, path, descriptor)
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="", closefd=False) as stream:
+                stream.write(text)
+                stream.flush()
+                os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if on_stage is None:
+            os.replace(temporary, path)
+        elif os.name == "nt":
+            os.rename(temporary, path)
+        else:
+            # В POSIX только создание новой ссылки гарантирует отказ при занятом имени.
+            os.link(temporary, path)
+            temporary.unlink()
+    except (Exception, KeyboardInterrupt):
+        # После регистрации уборкой управляет откат с проверкой идентификатора.
+        if on_stage is None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
         raise
 
 
-def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def atomic_write_json(
+    path: Path, data: dict[str, Any], *, on_stage: Callable[[Path, Path, int], None] | None = None
+) -> None:
     """Атомарно записывает читаемый JSON как UTF-8 без BOM."""
-    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", on_stage=on_stage)
 
 
 def metadata_path_for(csv_path: Path) -> Path:

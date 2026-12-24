@@ -91,6 +91,40 @@ def test_cli_logs_successful_preview(
     assert log.count(f"Предварительный просмотр завершён: {cli_plan}") == 1
 
 
+@pytest.mark.parametrize("fail_on_target", [False, True])
+def test_apply_logs_both_phases_before_moving_files(
+    frame_directory: Path,
+    cli_plan: Path,
+    cli_log: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_on_target: bool,
+) -> None:
+    from frame_sorter import renamer
+
+    before = content_hashes(frame_directory)
+    move = renamer._replace
+
+    def stop_at_first_target(source: Path, target: Path) -> None:
+        if source.suffix == ".tmp":
+            monkeypatch.setattr(renamer, "_replace", move)
+            raise OSError("Сбой при назначении имени")
+        move(source, target)
+
+    if fail_on_target:
+        monkeypatch.setattr(renamer, "_replace", stop_at_first_target)
+    result = main(["apply", "--folder", str(frame_directory), "--csv", str(cli_plan)])
+
+    assert result == (1 if fail_on_target else 0)
+    log = cli_log.read_text(encoding="utf-8")
+    first = "Перенос во временные имена"
+    second = "Перенос в итоговые имена"
+    final = "Операция не выполнена" if fail_on_target else "Переименование завершено"
+    assert log.count(first) == log.count(second) == 1
+    assert log.index(first) < log.index(second) < log.index(final)
+    if fail_on_target:
+        assert content_hashes(frame_directory) == before
+
+
 def test_cli_analysis_and_separate_preview(
     frame_directory: Path, cli_plan: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

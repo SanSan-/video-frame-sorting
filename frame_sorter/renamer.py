@@ -192,13 +192,14 @@ def _prepare_transaction(
     ]
     _ensure_temporary_names_available(folder, entries)
     journal: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "transaction_id": transaction_id,
         "generation": sequence.transaction_generation + 1,
         "status": "prepared",
         "folder": str(folder),
         "kind": "undo" if metadata["naming_mode"] == UNDO_NAMING_MODE else "sort",
         "entry_count": len(entries),
+        "entries_sha256": snapshot_digest(entries),
         "plan_id": metadata["plan_id"],
         "csv_path": str(_resolve_csv(csv_path)),
         "entries": entries,
@@ -235,7 +236,6 @@ def _execute_transaction(
         source_key="source",
         target_key="temporary",
         emit_event=emit_event,
-        emit_start=True,
     )
     _run_rename_phase(
         folder,
@@ -246,17 +246,33 @@ def _execute_transaction(
         source_key="temporary",
         target_key="target",
         emit_event=emit_event,
-        emit_start=False,
     )
     _start_phase(journal_path, journal, "verifying")
     _ensure_temporary_names_available(folder, entries)
     snapshot = _verify_targets(folder, plan, metadata["snapshot"])
+
+    def record_undo_file(temporary: Path, destination: Path, descriptor: int) -> None:
+        # При прерывании до публикации откату нужен идентификатор открытого файла.
+        owned = journal.setdefault("undo_files", {})
+        try:
+            info = os.fstat(descriptor)
+            identity = [info.st_dev, info.st_ino]
+            owned[temporary.name] = identity
+        except (OSError, KeyboardInterrupt):
+            owned[temporary.name] = _file_identity(temporary)
+            raise
+        if _file_identity(temporary) != identity:
+            raise TransactionError("Временный файл обратного плана подменён.")
+        owned[destination.name] = identity
+        atomic_write_json(journal_path, journal)
+
     undo_csv, undo_plan_id = _write_undo_plan(
         sequence,
         plan,
         snapshot,
         transaction_id=transaction_id,
         folder=folder,
+        on_stage=record_undo_file,
     )
     journal["undo_csv_path"] = str(undo_csv)
     journal["undo_plan_id"] = undo_plan_id
@@ -274,11 +290,9 @@ def _run_rename_phase(
     source_key: str,
     target_key: str,
     emit_event: ProgressCallback | None,
-    emit_start: bool,
 ) -> None:
     _start_phase(journal_path, journal, phase)
-    if emit_start:
-        _emit(emit_event, phase=phase, processed=0, total=len(entries))
+    _emit(emit_event, phase=phase, processed=0, total=len(entries))
     for index, entry in enumerate(entries, start=1):
         _replace(folder / str(entry[source_key]), folder / str(entry[target_key]))
         if index % 128 == 0 or index == len(entries):
@@ -355,6 +369,8 @@ def _validated_plan(
     target_names = _validated_target_names(metadata, len(sequence.frames))
     plan = _validated_csv_plan(sequence, csv_bytes, target_names)
     if metadata["naming_mode"] != UNDO_NAMING_MODE:
+        if tuple(target_names) != sequence.target_names:
+            raise ValidationError("Итоговые имена не соответствуют порядку сортировки. Выполните новый анализ.")
         _check_sort_identity(metadata, [source for source, _ in plan])
     if expected is not None:
         _check_expected_plan(sequence, plan_path, expected, metadata, plan)
@@ -410,66 +426,89 @@ def _check_expected_plan(
 
 
 def transaction_kind(folder: Path, data: dict[str, Any]) -> str | None:
-    """Для прежнего журнала ищет входной план только среди местных артефактов."""
+    """Для прежнего журнала определяет вид по истории и местным обратным парам."""
     if "kind" in data:
         return data["kind"]
     source = data.get("csv_path")
     if not isinstance(source, str) or not Path(source).is_absolute():
         raise TransactionError("Журнал не содержит путь применённого плана.")
-    path = Path(source)
     plan_id = data.get("plan_id")
-    if "plan_id" not in data and path.parent == folder and path.name.startswith("frame-sort-undo-"):
-        return "undo"
-    if "plan_id" not in data and path == folder / "frame-sort-plan.csv":
-        return _kind_from_history(folder, data["transaction_id"], None)
     if not isinstance(plan_id, str) or not plan_id:
-        raise TransactionError("Не удалось установить вид операции по прежнему журналу.")
-    kind = _kind_from_local_plan(path, plan_id) if path.parent == folder else None
-    return kind or _kind_from_history(folder, data["transaction_id"], plan_id)
-
-
-def _kind_from_local_plan(path: Path, plan_id: str) -> str | None:
-    metadata = _local_plan_metadata(path)
-    if metadata.get("plan_id") != plan_id:
         return None
-    if metadata.get("algorithm_version") == UNDO_VERSION:
-        return "undo"
-    if metadata.get("naming_mode") in ("generated-frame-pattern", "preserved-numeric-pattern"):
-        return "sort"
-    return None
+    return _kind_from_history(folder, data, plan_id)
 
 
-def _kind_from_history(folder: Path, transaction_id: str, plan_id: str | None) -> str | None:
+def _kind_from_history(
+    folder: Path, journal: dict[str, Any], plan_id: str
+) -> str | None:
     """Сопоставляет удалённый или внешний входной план с прежними обратными парами."""
     complete = True
+    latest = None
     for revision, previous in completed_transactions(folder):
-        if revision.transaction_id == transaction_id:
+        if revision.transaction_id == journal["transaction_id"]:
             continue
-        if plan_id is None:
-            return None
-        undo_id = previous.get("undo_plan_id")
-        if undo_id is None:
-            undo_id = _legacy_undo_id(folder, previous)
+        if latest is None or revision.order_key > latest.order_key:
+            latest = revision
+        undo_id = _previous_undo_id(folder, previous)
         if undo_id == plan_id:
             return "undo"
-        if not isinstance(undo_id, str) or not undo_id:
-            complete = False
-    return "sort" if complete else None
+        complete = complete and bool(undo_id)
+    generation = latest.generation + 1 if latest else 1
+    if not complete or journal.get("generation", generation) != generation:
+        return None
+    base_id = latest.transaction_id if latest else None
+    return "sort" if _matches_original_sort(folder, journal, base_id) else None
 
 
-def _legacy_undo_id(folder: Path, journal: dict[str, Any]) -> str | None:
+def _previous_undo_id(folder: Path, journal: dict[str, Any]) -> str | None:
+    value = journal.get("undo_plan_id")
+    if value is None:
+        value = _verified_undo_metadata(folder, journal).get("plan_id")
+    return value if isinstance(value, str) else None
+
+
+def _matches_original_sort(
+    folder: Path, journal: dict[str, Any], base_id: str | None
+) -> bool:
+    """Восстанавливает входной снимок и порядок сортировки по местной обратной паре."""
+    metadata = _verified_undo_metadata(folder, journal)
+    if not metadata:
+        return False
+    sources = {item["target"]: item["source"] for item in journal["entries"]}
+    original = {}
+    try:
+        for item in metadata["snapshot"]:
+            name = sources.get(item["name"], item["name"])
+            original[name] = {**item, "name": name}
+        indices = {name: i for i, name in enumerate(metadata["target_names"])}
+        order = [indices[name] for name in original]
+        digest = snapshot_digest(original[name] for name in indices)
+    except (KeyError, TypeError, UnicodeError):
+        return False
+    expected = sort_plan_id(AnalysisSettings(), digest, order, base_id)
+    return journal["plan_id"] == expected
+
+
+def _verified_undo_metadata(folder: Path, journal: dict[str, Any]) -> dict[str, Any]:
     """Учитывает только обратную пару, которую подтверждает её собственный журнал."""
     path = folder / f"frame-sort-undo-{journal['transaction_id']}.csv"
     if journal.get("folder") != str(folder) or journal.get("undo_csv_path") != str(path):
-        return None
+        return {}
     metadata = _local_plan_metadata(path)
-    if metadata.get("folder") != str(folder):
-        return None
     try:
+        snapshot = metadata.get("snapshot")
+        if (
+            metadata.get("folder") != str(folder)
+            or metadata.get("schema_version") != 1
+            or not isinstance(snapshot, list)
+            or metadata.get("frame_count") != len(snapshot)
+            or metadata.get("snapshot_sha256") != snapshot_digest(snapshot)
+        ):
+            return {}
         check_undo_candidate(path, journal, metadata)
-    except (ValidationError, OSError):
-        return None
-    return metadata["plan_id"]
+    except (ValidationError, OSError, UnicodeError):
+        return {}
+    return metadata
 
 
 def _local_plan_metadata(path: Path) -> dict[str, Any]:
@@ -646,7 +685,7 @@ def _ensure_targets_available(
 def _read_csv_rows(csv_bytes: bytes) -> list[tuple[int, str]]:
     try:
         with io.StringIO(csv_bytes.decode("utf-8"), newline="") as stream:
-            reader = csv.DictReader(stream)
+            reader = csv.DictReader(stream, strict=True)
             if reader.fieldnames != ["position", "source_filename"]:
                 raise ValidationError(
                     "CSV должен содержать только position,source_filename."
@@ -683,6 +722,7 @@ def _write_undo_plan(
     *,
     transaction_id: str,
     folder: Path,
+    on_stage: Callable[[Path, Path, int], None] | None = None,
 ) -> tuple[Path, str]:
     target_for_source = dict(plan)
     rows = [(frame.index, target_for_source[frame.name]) for frame in sequence.frames]
@@ -692,7 +732,7 @@ def _write_undo_plan(
     writer.writerow(("position", "source_filename"))
     writer.writerows(rows)
     csv_text = output.getvalue()
-    atomic_write_text(undo_csv, csv_text)
+    atomic_write_text(undo_csv, csv_text, on_stage=on_stage)
     digest = snapshot_digest(current_snapshot)
     plan_id = _undo_plan_id(transaction_id, digest, rows)
     metadata = {
@@ -709,7 +749,7 @@ def _write_undo_plan(
         "settings": {"kind": "undo"},
         "summary": {"moved_count": sum(source != target for source, target in plan)},
     }
-    atomic_write_json(metadata_path_for(undo_csv), metadata)
+    atomic_write_json(metadata_path_for(undo_csv), metadata, on_stage=on_stage)
     return undo_csv, plan_id
 
 
@@ -768,8 +808,36 @@ def _rollback_transaction(
     _set_status(journal_path, journal, "rollback_sources")
     _restore_sources(entries)
     _verify_restored_sources(entries)
-    _check_temporary_files(journal_path.parent.parent, journal["transaction_id"], set())
+    folder = journal_path.parent.parent
+    _remove_unfinished_undo(folder, journal)
+    _check_temporary_files(folder, journal["transaction_id"], set())
     _set_status(journal_path, journal, "rolled_back")
+
+
+def _file_identity(path: Path) -> list[int]:
+    stat = path.stat(follow_symlinks=False)
+    return [stat.st_dev, stat.st_ino]
+
+
+def _remove_unfinished_undo(folder: Path, journal: dict[str, Any]) -> None:
+    """После отказа удаляет только созданные этой операцией части обратной пары."""
+    owned = journal.get("undo_files", {})
+    if not isinstance(owned, dict):
+        raise TransactionError("Неверный список файлов обратного плана.")
+    if not owned:
+        return
+    stem = f"frame-sort-undo-{journal['transaction_id']}"
+    names = (f"{stem}.csv", f"{stem}.meta.json")
+    for path in folder.iterdir():
+        name = path.name
+        if name not in owned:
+            continue
+        if name not in names and not (
+            name.startswith(tuple(f".{part}." for part in names)) and name.endswith(".tmp")
+        ):
+            raise TransactionError("Неизвестное имя файла обратного плана.")
+        if not path.is_symlink() and _file_identity(path) == owned[name]:
+            path.unlink()
 
 
 def _validate_rollback_phase(phase: str) -> None:
@@ -900,8 +968,22 @@ def _local_recovery_pair(folder: Path, value: Any) -> tuple[Path, Path] | None:
     if not found:
         return None
     if len(found) != 2 or any(file.is_symlink() or not file.is_file() for file in found.values()):
+        if Path(value).parent != folder:
+            return None
         raise TransactionError("Для восстановления нужны местные CSV и метаданные без ссылок.")
     return found[names[0]], found[names[1]]
+
+
+def _recovery_metadata(folder: Path, journal: dict[str, Any], path: Path) -> dict[str, Any] | None:
+    """Для внешнего плана одноимённая местная пара может относиться к другой операции."""
+    if Path(journal["csv_path"]).parent == folder:
+        return _read_json(path)
+    try:
+        metadata = _read_json(path)
+    except ValidationError:
+        return None
+    plan_id = journal.get("plan_id")
+    return metadata if plan_id and metadata.get("plan_id") == plan_id else None
 
 
 def _legacy_unchanged_files(
@@ -913,8 +995,10 @@ def _legacy_unchanged_files(
     pair = _local_recovery_pair(folder, journal["csv_path"])
     if pair is None:
         return {}
+    metadata = _recovery_metadata(folder, journal, pair[1])
+    if metadata is None:
+        return {}
     csv_bytes = pair[0].read_bytes()
-    metadata = _read_json(pair[1])
     files = _legacy_snapshot(journal, metadata, csv_bytes)
     targets = _validated_target_names(metadata, len(files))
     rows = _read_csv_rows(csv_bytes)
@@ -937,7 +1021,7 @@ def _legacy_unchanged_files(
 def _check_legacy_recovery(
     folder: Path, journal: dict[str, Any], entries: list[dict[str, Any]]
 ) -> None:
-    """Без счётчика нужно объяснить расположение каждого JPEG до начала отката."""
+    """Без контрольной суммы нужно подтвердить расположение каждого JPEG до отката."""
     try:
         expected = _legacy_unchanged_files(folder, journal, entries)
     except (OSError, ValueError, ValidationError) as exc:
@@ -961,11 +1045,27 @@ def _check_legacy_recovery(
         _verify_journal_file(folder / name, fingerprint)
 
 
+def _check_journal_records(journal: dict[str, Any]) -> list[dict[str, Any]]:
+    version = journal.get("schema_version")
+    if type(version) is not int or version not in (1, 2):
+        raise TransactionError("Формат журнала транзакции не поддерживается.")
+    records = journal.get("entries")
+    if not isinstance(records, list):
+        raise TransactionError("Журнал не содержит список операций.")
+    count = journal.get("entry_count")
+    if version == 1 and "entry_count" not in journal and "kind" not in journal:
+        return records
+    if type(count) is not int or count != len(records):
+        raise TransactionError("Число операций в журнале не соответствует записям.")
+    if version == 2 and journal.get("entries_sha256") != snapshot_digest(records):
+        raise TransactionError("Контрольная сумма SHA-256 записей журнала не совпадает.")
+    return records
+
+
 def _journal_entries(folder: Path, journal: dict[str, Any]) -> list[dict[str, Any]]:
     transaction_id = journal.get("transaction_id")
     if (
         journal.get("folder") != str(folder)
-        or journal.get("schema_version") != 1
         or not isinstance(transaction_id, str)
         or not transaction_id
         or ntpath.isreserved(transaction_id)
@@ -973,13 +1073,7 @@ def _journal_entries(folder: Path, journal: dict[str, Any]) -> list[dict[str, An
     ):
         raise TransactionError("Журнал не соответствует каталогу или формату транзакции.")
     entries: list[dict[str, Any]] = []
-    raw_entries = journal.get("entries")
-    if not isinstance(raw_entries, list):
-        raise TransactionError("Журнал не содержит список операций.")
-    count = journal.get("entry_count")
-    legacy = "entry_count" not in journal and "kind" not in journal
-    if not legacy and (type(count) is not int or count != len(raw_entries)):
-        raise TransactionError("Число операций в журнале не соответствует записям.")
+    raw_entries = _check_journal_records(journal)
     for index, raw in enumerate(raw_entries):
         _check_journal_entry(raw, f".frame-sort-{transaction_id}-{index:08d}.tmp")
         entries.append(
@@ -994,7 +1088,7 @@ def _journal_entries(folder: Path, journal: dict[str, Any]) -> list[dict[str, An
         if len({entry[field].casefold() for entry in entries}) != len(entries):
             raise TransactionError("Журнал содержит повторные имена файлов.")
     _check_temporary_files(folder, transaction_id, {e["temporary"].casefold() for e in entries})
-    if legacy:
+    if journal["schema_version"] == 1:
         _check_legacy_recovery(folder, journal, entries)
     return entries
 

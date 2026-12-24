@@ -21,6 +21,12 @@ from frame_sorter.service import (
 )
 
 
+_RENAME_PHASES = {
+    "phase1": "Перенос во временные имена",
+    "phase2": "Перенос в итоговые имена",
+}
+
+
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         raise FrameSorterError(f"Некорректные аргументы: {message}")
@@ -108,8 +114,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _log_event(logger: logging.Logger, event: dict[str, object]) -> None:
     message = str(event.get("message") or "").strip()
+    phase = _RENAME_PHASES.get(str(event.get("phase")))
     if message:
         logger.info("%s", message)
+    elif phase and event.get("processed") == 0:
+        logger.info("%s. Файлов: %s.", phase, event["total"])
     else:
         logger.debug("Событие: %s", event)
 

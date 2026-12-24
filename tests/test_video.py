@@ -25,6 +25,8 @@ def _probe_payload(
         {
             "index": 0,
             "codec_type": "video",
+            "codec_name": "h264",
+            "has_b_frames": 0,
             "duration": duration,
             "avg_frame_rate": "25/1",
             "r_frame_rate": "25/1",
@@ -192,6 +194,7 @@ def test_rebuild_uses_natural_order_and_publishes_verified_mp4(
     assert manifest_path is not None and not manifest_path.exists()
     assert temporary_output is not None and not temporary_output.exists()
     ffmpeg_command = next(command for command, _kwargs in calls if "-bsf:v" in command)
+    assert "-xerror" in ffmpeg_command
     assert _option(ffmpeg_command, "-map", occurrence=1) == "0:v:0"
     assert _option(ffmpeg_command, "-map", occurrence=2) == "1:1"
     assert _option(ffmpeg_command, "-map_metadata") == "1"
@@ -972,17 +975,20 @@ def test_container_duration_error_contains_diagnostics() -> None:
     assert "допуск 0.52416000 с" in message
 
 
+@pytest.mark.parametrize(("operation", "code"), [("ffmpeg", 9), ("ffmpeg", 0), ("ffprobe", 0)])
 def test_failed_command_keeps_bounded_stderr_tail(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    operation: str,
+    code: int,
 ) -> None:
     detail = " начало" + "x" * 8200 + "КОНЕЦ\n "
     monkeypatch.setattr(
         video.subprocess,
         "run",
         lambda *_args, **_kwargs: subprocess.CompletedProcess(
-            ["ffmpeg"],
-            9,
+            [operation],
+            code,
             stdout="",
             stderr=detail,
         ),
@@ -990,13 +996,13 @@ def test_failed_command_keeps_bounded_stderr_tail(
 
     with pytest.raises(VideoRebuildError) as caught:
         video._run_command(
-            ["ffmpeg", "input with spaces.mp4"],
+            [operation, "-loglevel", "error", "input with spaces.mp4"],
             timeout=1,
-            operation="ffmpeg",
+            operation=operation,
         )
 
     message = str(caught.value)
-    assert "кодом 9" in message
+    assert operation in message and f"кодом {code}" in message
     tail = "…" + detail.strip()[-8192:]
     assert message.endswith(tail)
     assert caplog.messages[-1].endswith(tail)

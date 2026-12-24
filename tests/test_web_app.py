@@ -6,6 +6,8 @@ import sqlite3
 import threading
 from pathlib import Path
 from shutil import copyfile
+from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
@@ -211,6 +213,65 @@ def test_start_failure_preserves_last_job(
 def _history(client: TestClient) -> dict[str, dict]:
     jobs = client.get("/api/jobs").json()["jobs"]
     return {row["job_id"]: client.get(f"/api/jobs/{row['job_id']}").json() for row in jobs}
+
+
+def _check_recent_jobs(client: TestClient, started: list[str]) -> None:
+    expected = started[:0:-1]
+    assert len(expected) == 16
+    for path in ("job", "jobs"):
+        assert client.get(f"/api/{path}/{started[0]}").status_code == 404
+    jobs = client.get("/api/jobs?limit=100").json()["jobs"]
+    assert [item["job_id"] for item in jobs] == expected
+    assert all(not item["active"] for item in jobs)
+    store = web_app._job_store
+    assert store is not None
+    assert [item["job_id"] for item in store.list()] == expected
+    for path in ("active", "active-job"):
+        assert client.get(f"/api/{path}").json()["job_id"] == started[-1]
+
+
+def test_history_after_failed_terminal_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _enable_test_history(tmp_path, monkeypatch)
+    with TestClient(web_app.app) as client:
+        store = web_app._job_store
+        assert store is not None
+        save = store.save
+
+        def refuse_terminal(snapshot, *args, **kwargs):
+            if snapshot["terminal"]:
+                raise sqlite3.OperationalError("отказ сохранения завершения")
+            save(snapshot, *args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(store, "save", refuse_terminal)
+            first = _run_test_analysis(client, tmp_path)
+        assert client.get(f"/api/job/{first}").json()["persistence_error"] == "отказ сохранения завершения"
+        assert store.load(first)["active"]
+        started = [first, *(_run_test_analysis(client, tmp_path) for _ in range(16))]
+        _check_recent_jobs(client, started)
+    with TestClient(web_app.app) as client:
+        _check_recent_jobs(client, started)
+
+
+@pytest.mark.parametrize("clock", ["backwards", "same"])
+def test_history_uses_launch_order_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: str,
+) -> None:
+    _enable_test_history(tmp_path, monkeypatch)
+    # При равных датах сортировка идентификаторов также даёт обратный порядок.
+    numbers = iter(range(17, 0, -1))
+    monkeypatch.setattr(web_app, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=next(numbers))))
+    now = 1000.0
+    monkeypatch.setattr(web_app, "time", SimpleNamespace(time=lambda: now))
+    started = []
+    with TestClient(web_app.app) as client:
+        for i in range(17):
+            if clock == "backwards":
+                now = 1000.0 + i if i < 16 else 500.0
+            started.append(_run_test_analysis(client, tmp_path))
+        _check_recent_jobs(client, started)
+    with TestClient(web_app.app) as client:
+        _check_recent_jobs(client, started)
 
 
 def _deny_commit(action: int, operation: str | None, *_args) -> int:

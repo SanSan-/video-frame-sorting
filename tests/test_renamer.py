@@ -700,7 +700,9 @@ def _create_recovery_case(
     return folder, journal_path, originals
 
 
-def _interrupt_after_last_move(folder: Path, csv_path: Path) -> tuple[Path, dict]:
+def _interrupt_after_last_move(
+    folder: Path, csv_path: Path, *, legacy: bool = True
+) -> tuple[Path, dict]:
     def interrupt(event: dict) -> None:
         if event["phase"] == "phase2" and event["processed"] == event["total"]:
             raise SystemExit
@@ -712,6 +714,9 @@ def _interrupt_after_last_move(folder: Path, csv_path: Path) -> tuple[Path, dict
     journal = json.loads(path.read_text(encoding="utf-8"))
     assert journal["status"] == "phase2"
     assert journal.pop("entry_count") == len(journal["entries"]) > 0
+    if legacy:
+        journal["schema_version"] = 1
+        del journal["entries_sha256"]
     return path, journal
 
 
@@ -721,7 +726,7 @@ def test_recovery_rejects_lost_last_move_after_phase_two(
 ) -> None:
     next(frame_directory.glob("*.jpg")).rename(frame_directory / "кадр.jpg")
     plan = analyze_folder(frame_directory)
-    path, journal = _interrupt_after_last_move(frame_directory, plan.csv_path)
+    path, journal = _interrupt_after_last_move(frame_directory, plan.csv_path, legacy=legacy)
     if legacy:
         del journal["kind"]
     journal["entries"].pop()
@@ -740,8 +745,9 @@ def test_recovery_rejects_lost_last_move_after_phase_two(
 
 
 @pytest.mark.parametrize("keep_pair", [True, False])
+@pytest.mark.parametrize("counted", [True, False])
 def test_recovery_legacy_complete_after_phase_two(
-    frame_directory: Path, tmp_path: Path, keep_pair: bool
+    frame_directory: Path, tmp_path: Path, keep_pair: bool, counted: bool
 ) -> None:
     if not keep_pair:
         for i, path in enumerate(sorted(frame_directory.glob("*.jpg"))):
@@ -749,7 +755,10 @@ def test_recovery_legacy_complete_after_phase_two(
     original = content_hashes(frame_directory)
     plan = analyze_folder(frame_directory, output_csv=tmp_path / "outside.csv")
     path, journal = _interrupt_after_last_move(frame_directory, plan.csv_path)
-    del journal["kind"]
+    if counted:
+        journal["entry_count"] = len(journal["entries"])
+    else:
+        del journal["kind"]
     renamer.atomic_write_json(path, journal)
     if keep_pair:
         for source in (plan.csv_path, plan.metadata_path):
@@ -832,6 +841,40 @@ def test_recovery_legacy_checks_snapshot_and_csv_bijection(
     assert _rename_files(frame_directory) == before
 
 
+@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.parametrize("other", ["csv", "unrelated", "invalid"])
+def test_legacy_external_plan_with_unrelated_local_csv(
+    frame_directory: Path, tmp_path: Path, complete: bool, other: str
+) -> None:
+    if complete:
+        for i, path in enumerate(sorted(frame_directory.glob("*.jpg"))):
+            path.rename(frame_directory / f"cam_{i + 80}.jpg")
+    original = content_hashes(frame_directory)
+    plan = analyze_folder(frame_directory, output_csv=tmp_path / "outside.csv")
+    path, journal = _interrupt_after_last_move(frame_directory, plan.csv_path)
+    assert (len(journal["entries"]) == len(original)) is complete
+    del journal["kind"]
+    renamer.atomic_write_json(path, journal)
+    csv = frame_directory / plan.csv_path.name
+    meta = frame_directory / plan.metadata_path.name
+    csv.write_bytes(b"other")
+    if other == "unrelated":
+        renamer.atomic_write_json(meta, {"plan_id": "other"})
+    elif other == "invalid":
+        meta.write_bytes(b"{")
+    before = _rename_files(frame_directory)
+
+    if complete:
+        assert renamer.recover_transaction(frame_directory) == path
+        assert content_hashes(frame_directory) == original
+        assert csv.read_bytes() == b"other"
+        assert (renamer.file_sha256(meta) if meta.exists() else None) == before.get(meta)
+    else:
+        with pytest.raises(TransactionError):
+            renamer.recover_transaction(frame_directory)
+        assert _rename_files(frame_directory) == before
+
+
 @pytest.mark.parametrize("link", [None, "csv", "metadata"])
 def test_legacy_recovery_uses_only_local_regular_files(
     frame_directory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str | None
@@ -872,3 +915,157 @@ def test_legacy_recovery_uses_only_local_regular_files(
             renamer.recover_transaction(frame_directory)
 
     assert _rename_files(frame_directory) == before
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+@pytest.mark.parametrize("damage", ["order", "quote"])
+def test_strict_sort_plan_before_transaction(
+    frame_directory: Path, tmp_path: Path, operation, damage: str
+) -> None:
+    folder = tmp_path / "two"
+    folder.mkdir()
+    for position, source in enumerate(sorted(frame_directory.glob("*.jpg"))[:2], start=8):
+        source.rename(folder / f"cam_{position:02d}.jpg")
+    plan = analyze_folder(folder)
+    preview_rename(folder, plan.csv_path)
+    metadata = json.loads(plan.metadata_path.read_text(encoding="utf-8"))
+    if damage == "order":
+        metadata["target_names"].reverse()
+    else:
+        csv = plan.csv_path.read_text(encoding="utf-8").rstrip()
+        header, name = csv.rsplit(",", 1)
+        renamer.atomic_write_text(plan.csv_path, f'{header},"{name}')
+        metadata["csv_sha256"] = renamer.file_sha256(plan.csv_path)
+    renamer.atomic_write_json(plan.metadata_path, metadata)
+    before = _rename_files(folder)
+
+    with pytest.raises(ValidationError):
+        operation(folder, plan.csv_path)
+
+    assert _rename_files(folder) == before
+    assert not (folder / ".frame-sort-state").exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("damage", ["source", "loss"])
+def test_recovery_rejects_consistent_count_with_wrong_moves(
+    frame_directory: Path, legacy: bool, damage: str
+) -> None:
+    plan = analyze_folder(frame_directory)
+    path, _ = _interrupt_after_last_move(frame_directory, plan.csv_path)
+    journal = json.loads(path.read_text(encoding="utf-8"))
+    if legacy:
+        journal["schema_version"] = 1
+        journal.pop("entries_sha256", None)
+    else:
+        plan.csv_path.unlink()
+        plan.metadata_path.unlink()
+    if damage == "loss":
+        journal["entries"].pop()
+        journal["entry_count"] -= 1
+    else:
+        journal["entries"][0]["source"] = "other.jpg"
+    renamer.atomic_write_json(path, journal)
+    before = _rename_files(frame_directory)
+
+    with pytest.raises(TransactionError):
+        renamer.recover_transaction(frame_directory)
+
+    assert _rename_files(frame_directory) == before
+    with pytest.raises(TransactionError, match="незавершённая"):
+        analyze_folder(frame_directory)
+
+
+@pytest.mark.parametrize("part", ["csv", "meta.json"])
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("stage", ["descriptor", "path", "write"])
+def test_interrupted_undo_write_cleans_only_owned_files(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, part: str, blocked: bool, stage: str
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder)
+    before = content_hashes(folder)
+    sync, unlink, identity, stat = os.fsync, Path.unlink, renamer._file_identity, os.fstat
+    temporary = foreign = None
+
+    def interrupt(descriptor):
+        nonlocal temporary, foreign
+        if temporary is None:
+            candidate = next(folder.glob(f".frame-sort-undo-*.{part}.*.tmp"), None)
+            if candidate and os.path.samestat(candidate.stat(), stat(descriptor)):
+                temporary = candidate
+                foreign = temporary.with_suffix(".чужой.tmp")
+                foreign.write_bytes(b"other")
+                raise KeyboardInterrupt
+        if stage == "descriptor":
+            return stat(descriptor)
+        return sync(descriptor)
+
+    def interrupt_stage(file):
+        if temporary is None and file.match(f".frame-sort-undo-*.{part}.*.tmp"):
+            with file.open("rb") as stream:
+                interrupt(stream.fileno())
+        return identity(file)
+
+    def deny_cleanup(path, **options):
+        if path == temporary:
+            raise PermissionError("Файл занят")
+        unlink(path, **options)
+
+    with monkeypatch.context() as patch:
+        if stage == "descriptor":
+            patch.setattr(os, "fstat", interrupt)
+        elif stage == "path":
+            patch.setattr(renamer, "_file_identity", interrupt_stage)
+        else:
+            patch.setattr(os, "fsync", interrupt)
+        if blocked:
+            patch.setattr(Path, "unlink", deny_cleanup)
+        with pytest.raises(KeyboardInterrupt):
+            apply_rename(folder, plan.csv_path)
+        assert temporary is not None
+        path = next(folder.glob(".frame-sort-state/transaction-*.json"))
+        if blocked:
+            assert temporary.exists()
+            assert json.loads(path.read_text(encoding="utf-8"))["status"] != "rolled_back"
+            with pytest.raises(TransactionError, match="незавершённая"):
+                analyze_folder(folder)
+            with pytest.raises((TransactionError, OSError)):
+                renamer.recover_transaction(folder)
+    if blocked:
+        renamer.recover_transaction(folder)
+    assert json.loads(path.read_text(encoding="utf-8"))["status"] == "rolled_back"
+    assert content_hashes(folder) == before
+    assert not temporary.exists()
+    assert foreign.read_bytes() == b"other"
+    assert not list(folder.glob("frame-sort-undo-*"))
+    preview_rename(folder, plan.csv_path)
+
+
+@pytest.mark.parametrize("posix", [False, True])
+def test_undo_publication_preserves_competing_csv(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, posix: bool
+) -> None:
+    from unittest.mock import Mock
+
+    from frame_sorter import io_utils
+
+    plan = analyze_folder(frame_directory)
+    before = content_hashes(frame_directory)
+    system = Mock(wraps=os)
+    system.name = "posix" if posix else os.name
+    publish = "link" if system.name == "posix" else "rename"
+
+    def occupy(temporary, destination):
+        destination.write_bytes(b"other")
+        getattr(os, publish)(temporary, destination)
+
+    getattr(system, publish).side_effect = occupy
+    monkeypatch.setattr(io_utils, "os", system)
+    with pytest.raises(TransactionError, match="восстановлены"):
+        apply_rename(frame_directory, plan.csv_path)
+
+    assert content_hashes(frame_directory) == before
+    (foreign,) = frame_directory.glob("frame-sort-undo-*")
+    assert foreign.read_bytes() == b"other"
+    assert not list(frame_directory.glob(".frame-sort-undo-*.tmp"))

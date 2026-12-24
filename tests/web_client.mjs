@@ -120,14 +120,22 @@ async function reconnect() {
   assert.equal(timers.size, 0);
 }
 
-async function lateRefreshError(returnToFirst = false) {
-  await click("pick");
+function delayRequest(path) {
   const fetch = globalThis.fetch;
-  let rejectFirst;
-  globalThis.fetch = () => new Promise((_, reject) => { rejectFirst = reject; });
-  await click("refresh");
-  globalThis.fetch = fetch;
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  globalThis.fetch = (url, options) => {
+    if (url !== path) return fetch(url, options);
+    globalThis.fetch = fetch;
+    started.resolve();
+    return result.promise;
+  };
+  return {started: started.promise, result};
+}
+
+async function changeFolder(returnToFirst) {
   const input = elements.get("folder");
+  assert.equal(input.readOnly, false);
   input.value = "C:/second";
   input.dispatchEvent(new Event("input"));
   if (returnToFirst) {
@@ -137,22 +145,88 @@ async function lateRefreshError(returnToFirst = false) {
   folder = input.value;
   input.dispatchEvent(new Event("blur"));
   await setImmediate();
-  job = activeJob(jobId, 8);
-  await click("analyze");
-  const [stream] = streams;
-  stream.send(9, {type: "log", message: "номер 9"});
-  rejectFirst(new Error("Прежняя проверка каталога"));
-  await setImmediate();
+}
 
-  assert.equal(input.value, folder);
+function finishOldRequest(result, outcome) {
+  if (outcome === "error") {
+    result.reject(new Error("Прежняя проверка каталога"));
+    return;
+  }
+  const body = {
+    folder: "C:/frames", path: "C:/frames/old.mp4", workflow: {warnings: ["Прежний каталог"]},
+    job_id: "b".repeat(32), terminal: true, active: false, status: "completed", progress: 100,
+  };
+  result.resolve({ok: true, json: async () => outcome === "cancel" ? {folder: null} : body});
+}
+
+function checkLiveJob(stream, oldLog) {
+  assert.equal(elements.get("folder").value, folder);
+  assert.equal(elements.get("workflowWarnings").textContent, "");
   assert.equal(stream.closed, false);
   assert.equal(elements.get("analyze").disabled, true);
   assert.equal(elements.get("terminalStatus").textContent, "в работе");
+  assert.equal(elements.get("progress").textContent, "44%");
+  assert.equal(elements.get("log").textContent, oldLog);
   stream.send(10, {type: "log", message: "номер 10"});
   stream.send(10, {type: "log", message: "повтор"});
   const log = elements.get("log").textContent;
   assert.deepEqual(log.match(/номер \d+/gu), ["номер 9", "номер 10"]);
   assert.doesNotMatch(log, /Прежняя проверка|повтор/u);
+  window.dispatchEvent(new Event("pagehide"));
+  window.dispatchEvent(new Event("pageshow"));
+  assert.equal(streams[1].path, `/api/stream/${jobId}?cursor=10`);
+}
+
+async function lateResponse(path, button, outcome, returnToFirst = false) {
+  const boot = import(new URL("app.js", staticDir));
+  if (button) await boot;
+  if (button === "refresh" || button === "pick-original-video") await click("pick");
+  const {started, result} = delayRequest(path);
+  if (button) await click(button);
+  await started;
+  await changeFolder(returnToFirst);
+  if (path === "/api/pick-video") {
+    const status = elements.get("status").textContent;
+    finishOldRequest(result, outcome);
+    await setImmediate();
+    assert.equal(elements.get("original-video").value, "");
+    assert.equal(elements.get("status").textContent, status);
+    assert.equal(elements.get("analyze").disabled, false);
+    assert.doesNotMatch(elements.get("log").textContent, /Прежняя проверка/u);
+    return;
+  }
+
+  job = {...activeJob(jobId, 8), progress: 44};
+  await click("analyze");
+  const [stream] = streams;
+  stream.send(9, {type: "log", message: "номер 9"});
+  const oldLog = elements.get("log").textContent;
+  finishOldRequest(result, outcome);
+  await boot;
+  await setImmediate();
+  checkLiveJob(stream, oldLog);
+}
+
+async function clearPendingFolder(outcome) {
+  const input = elements.get("folder");
+  const {started, result} = delayRequest("/api/refresh");
+  input.value = folder;
+  input.dispatchEvent(new Event("input"));
+  input.dispatchEvent(new Event("blur"));
+  await started;
+  input.value = "";
+  input.dispatchEvent(new Event("input"));
+  finishOldRequest(result, outcome);
+  await setImmediate();
+
+  assert.equal(input.value, "");
+  assert.equal(elements.get("workflowSummary").textContent, "Каталог не выбран");
+  assert.equal(elements.get("terminalStatus").textContent, "ожидание");
+  assert.equal(elements.get("pick").disabled, false);
+  assert.equal(elements.get("refresh").disabled, true);
+  assert.equal(elements.get("analyze").disabled, true);
+  assert.equal(elements.get("workflowWarnings").textContent, "");
+  assert.doesNotMatch(elements.get("log").textContent, /Прежняя проверка/u);
 }
 
 async function currentRefreshError() {
@@ -232,15 +306,33 @@ const scenarios = {
   analyzed: () => checkStage(1, "rename", "Переименовать"),
   sorted: () => checkStage(2, "rebuild", "Собрать MP4"),
   reconnect,
-  lateRefreshError,
-  returnToFirst: () => lateRefreshError(true),
   currentRefreshError,
+  clearPendingSuccess: () => clearPendingFolder("success"),
+  clearPendingError: () => clearPendingFolder("error"),
   interrupted,
   switchJob,
   leavePage,
 };
 
+const delayed = {
+  lateRefreshError: ["/api/refresh", "refresh", "error"],
+  returnToFirst: ["/api/refresh", "refresh", "error", true],
+  latePickSuccess: ["/api/pick", "pick", "success"],
+  latePickError: ["/api/pick", "pick", "error"],
+  latePickCancel: ["/api/pick", "pick", "cancel"],
+  latePickCheckSuccess: ["/api/refresh", "pick", "success", true],
+  latePickCheckError: ["/api/refresh", "pick", "error"],
+  lateInitialSuccess: ["/api/active-job", null, "success"],
+  lateInitialError: ["/api/active-job", null, "error"],
+  lateVideoSuccess: ["/api/pick-video", "pick-original-video", "success", true],
+  lateVideoError: ["/api/pick-video", "pick-original-video", "error"],
+};
+
 const scenario = process.argv[2];
-if (["reconnect", "switchJob", "leavePage", "interrupted"].includes(scenario)) job = activeJob(jobId, 8);
-await import(new URL("app.js", staticDir));
-await scenarios[scenario]();
+if (Object.hasOwn(delayed, scenario)) {
+  await lateResponse(...delayed[scenario]);
+} else {
+  if (["reconnect", "switchJob", "leavePage", "interrupted"].includes(scenario)) job = activeJob(jobId, 8);
+  await import(new URL("app.js", staticDir));
+  await scenarios[scenario]();
+}

@@ -11,6 +11,9 @@ import pytest
     [
         "warnings", "initial", "analyzed", "sorted", "reconnect", "switchJob", "leavePage",
         "lateRefreshError", "returnToFirst", "currentRefreshError", "interrupted",
+        "clearPendingSuccess", "clearPendingError",
+        "latePickSuccess", "latePickError", "latePickCancel", "latePickCheckSuccess",
+        "latePickCheckError", "lateInitialSuccess", "lateInitialError", "lateVideoSuccess", "lateVideoError",
     ],
 )
 def test_web_client(scenario: str) -> None:

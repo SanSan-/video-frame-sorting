@@ -71,7 +71,7 @@ def test_complete_undo_pair_dominates_plan_and_enables_rebuild(tmp_path: Path) -
     folder = _folder(tmp_path)
     plan = _write_pair(folder, "frame-sort-plan")
     undo = _write_pair(folder, "frame-sort-undo-abc123")
-    journal = _write_completed_journal(folder, undo, "abc123")
+    journal = _write_completed_journal(folder, undo, "abc123", confirmed=True)
     newer = journal.stat().st_mtime_ns + 10_000_000
     os.utime(plan, ns=(newer, newer))
 
@@ -382,7 +382,7 @@ def test_authoritative_sort_does_not_fall_back_to_orphan_undo(tmp_path: Path) ->
     folder = _folder(tmp_path)
     _write_pair(folder, "frame-sort-plan")
     authoritative = _write_pair(folder, "frame-sort-undo-sort")
-    _write_completed_journal(folder, authoritative, "sort")
+    _write_completed_journal(folder, authoritative, "sort", confirmed=True)
     orphan = _write_pair(folder, "frame-sort-undo-orphan")
     newer = authoritative.stat().st_mtime_ns + 10_000_000
     os.utime(orphan, ns=(newer, newer))
@@ -511,10 +511,15 @@ def _write_completed_journal(
     transaction_id: str,
     *,
     generation: object = None,
+    confirmed: bool = False,
 ) -> Path:
     state_dir = folder / ".frame-sort-state"
     state_dir.mkdir(exist_ok=True)
     journal = state_dir / f"transaction-{transaction_id}.json"
+    details = {}
+    if confirmed:
+        metadata = json.loads(undo_csv.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        details = {"kind": "sort", "undo_plan_id": metadata["plan_id"]}
     journal.write_text(
         json.dumps(
             {
@@ -524,6 +529,7 @@ def _write_completed_journal(
                 "folder": str(folder),
                 "undo_csv_path": str(undo_csv),
                 "csv_path": str(folder / "frame-sort-plan.csv"),
+                **details,
                 **({"generation": generation} if generation is not None else {}),
             },
             ensure_ascii=False,
@@ -610,3 +616,64 @@ def test_legacy_external_sort_uses_only_verified_local_history(
     actions = inspect_folder_artifacts(folder)["actions"]
     assert actions["undo"] and actions["rebuild"]
     assert require_undo_cache(folder) == require_rebuild_cache(folder) == latest.undo_csv_path
+
+
+@pytest.mark.parametrize("numbered", [False, True])
+@pytest.mark.parametrize(
+    "damage", ["missing_history", "partial_input", "missing_plan_id", "no_moves"]
+)
+def test_legacy_restore_does_not_authorize_another_undo(
+    frame_directory: Path, numbered: bool, damage: str
+) -> None:
+    from frame_sorter.io_utils import atomic_write_json, metadata_path_for
+    from frame_sorter.service import analyze_folder, apply_rename, preview_rename
+    from frame_sorter.web.workflow import select_undo_plan
+    from tests.conftest import content_hashes
+
+    folder = frame_directory
+    if damage == "no_moves":
+        folder = frame_directory.parent / "one"
+        folder.mkdir()
+        next(frame_directory.glob("*.jpg")).rename(folder / "cam_00.jpg")
+    before = content_hashes(folder)
+    sorted_frames = apply_rename(folder, analyze_folder(folder).csv_path)
+    path, expected = select_undo_plan(folder)
+    preview_rename(folder, path, expected=expected)
+    restore = {
+        "missing_history": folder.parent / "restore.csv",
+        "partial_input": folder / "restore.csv",
+    }.get(damage, folder / "frame-sort-plan.csv")
+    copyfile(path, restore)
+    copyfile(metadata_path_for(path), metadata_path_for(restore))
+    restored = apply_rename(folder, restore)
+    if damage == "no_moves":
+        assert sorted_frames.renamed_count == restored.renamed_count == 0
+    for timestamp, result in enumerate((sorted_frames, restored), start=1):
+        data = json.loads(result.journal_path.read_text(encoding="utf-8"))
+        del data["kind"], data["undo_plan_id"]
+        data["schema_version"] = 1
+        del data["entries_sha256"]
+        if damage in {"missing_plan_id", "no_moves"}:
+            del data["plan_id"]
+        if not numbered:
+            del data["generation"]
+        atomic_write_json(result.journal_path, data)
+        os.utime(result.journal_path, (timestamp, timestamp))
+    if damage in {"missing_plan_id", "no_moves"}:
+        restore.unlink()
+        metadata_path_for(restore).unlink()
+    if damage != "partial_input":
+        sorted_frames.journal_path.unlink()
+    else:
+        atomic_write_json(metadata_path_for(restore), {
+            "plan_id": data["plan_id"], "naming_mode": "preserved-numeric-pattern",
+        })
+
+    assert inspect_folder_artifacts(folder)["actions"] == {
+        "analyze": True, "rename": False, "undo": False, "rebuild": False,
+    }
+    with pytest.raises(WorkflowArtifactError):
+        select_undo_plan(folder)
+    with pytest.raises(WorkflowArtifactError):
+        require_rebuild_cache(folder)
+    assert content_hashes(folder) == before

@@ -226,7 +226,9 @@ def rebuild_video(
             expected_count=frame_count,
             output=True,
         )
-        output_duration = output_probe.reported_duration or output_timing.total_duration
+        output_duration = output_probe.reported_duration
+        if output_duration is None:
+            output_duration = output_timing.total_duration
         _emit(
             emit_event,
             type="media_probe",
@@ -361,10 +363,39 @@ def _probe_json(command: list[str]) -> dict[str, Any]:
     return payload
 
 
-def _check_original_format(format_data: Any) -> None:
+def _check_container_format(format_data: Any, role: str) -> None:
     name = format_data.get("format_name") if isinstance(format_data, dict) else None
     if not isinstance(name, str) or {"mp4", "mov"}.isdisjoint(name.casefold().split(",")):
-        raise VideoRebuildError("ffprobe не подтвердил формат MP4/MOV исходного видео.")
+        raise VideoRebuildError(f"ffprobe не подтвердил формат MP4/MOV {role} видео.")
+
+
+def _check_output_video(
+    streams: list[dict[str, Any]], frames: tuple[dict[str, Any], ...],
+) -> None:
+    """Сверяет фактический видеопоток до публикации временного файла."""
+    if len(streams) != 1:
+        raise VideoRebuildError("В результате должен быть ровно один видеопоток.")
+    stream = streams[0]
+    if stream.get("codec_name") != "h264":
+        raise VideoRebuildError("ffprobe не подтвердил кодек H.264 итогового видео.")
+    reordered = stream.get("has_b_frames")
+    if type(reordered) is not int or reordered != 0 or any(frame.get("pict_type") == "B" for frame in frames):
+        raise VideoRebuildError("Не удалось подтвердить отсутствие B-кадров в итоговом видео.")
+
+
+def _reported_duration(
+    format_data: dict[str, Any], streams: list[Any], *, output: bool,
+) -> Decimal | None:
+    """Сохраняет явный ноль результата для диагностики при проверке длительности."""
+    duration = _finite_decimal(format_data.get("duration"))
+    if duration is not None and (output or duration > 0):
+        return duration
+    durations = (
+        _positive_decimal(stream.get("duration"))
+        for stream in streams
+        if isinstance(stream, dict)
+    )
+    return max((value for value in durations if value is not None), default=None)
 
 
 def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _MediaProbe:
@@ -376,9 +407,9 @@ def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _Med
         "json",
         "-show_entries",
         (
-            "stream=index,codec_type,codec_name,sample_rate,nb_frames,duration,"
+            "stream=index,codec_type,codec_name,has_b_frames,sample_rate,nb_frames,duration,"
             "start_time,time_base,avg_frame_rate,"
-            "r_frame_rate:frame=media_type,stream_index,pts_time,"
+            "r_frame_rate:frame=media_type,stream_index,pict_type,pts_time,"
             "best_effort_timestamp_time,pkt_duration_time,duration_time,duration,pkt_duration,"
             "nb_samples:format=duration,start_time,format_name"
             ":format_tags:stream_tags=language,handler_name"
@@ -391,20 +422,24 @@ def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _Med
         os.fspath(path),
     ]
     payload = _probe_json(command)
-    if ffmpeg is not None:
-        _check_original_format(payload.get("format"))
+    output = ffmpeg is None
+    format_data = payload.get("format")
+    _check_container_format(format_data, _OUTPUT_ROLE if output else _SOURCE_ROLE)
     streams = payload.get("streams")
     frames = payload.get("frames")
     if not isinstance(streams, list) or not isinstance(frames, list):
         raise VideoRebuildError("ffprobe не вернул сведения о потоках и кадрах.")
-    video_stream = next(
-        (stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "video"),
-        None,
-    )
-    if video_stream is None:
+    video_streams = [
+        stream for stream in streams
+        if isinstance(stream, dict) and stream.get("codec_type") == "video"
+    ]
+    if not video_streams:
         raise VideoRebuildError(f"В видео нет видеопотока: {path.name}")
+    video_stream = video_streams[0]
     stream_index = _integer(video_stream.get("index"), "индекс видеопотока")
     video_frames = _stream_frames(frames, "video", stream_index)
+    if output:
+        _check_output_video(video_streams, video_frames)
     audio_streams = tuple(
         stream
         for stream in streams
@@ -421,34 +456,16 @@ def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _Med
         else None
     )
     audio_frames = _stream_frames(frames, "audio", audio_stream_index)
-    format_data = payload.get("format")
-    format_duration = (
-        _positive_decimal(format_data.get("duration"))
-        if isinstance(format_data, dict)
-        else None
-    )
-    stream_durations = [
-        duration
-        for stream in streams
-        if isinstance(stream, dict)
-        for duration in (_positive_decimal(stream.get("duration")),)
-        if duration is not None
-    ]
-    reported_duration = format_duration or (max(stream_durations) if stream_durations else None)
     return _MediaProbe(
         video_stream=video_stream,
         video_frames=video_frames,
         audio_stream_count=len(audio_streams),
         audio_stream=audio_stream,
         audio_frames=audio_frames,
-        reported_duration=reported_duration,
+        reported_duration=_reported_duration(format_data, streams, output=output),
         format_tags=_media_tags(format_data, "контейнера"),
         chapters=_probe_chapters(payload),
-        start_time=(
-            _finite_decimal(format_data.get("start_time")) or Decimal(0)
-            if isinstance(format_data, dict)
-            else Decimal(0)
-        ),
+        start_time=_finite_decimal(format_data.get("start_time")) or Decimal(0),
     )
 
 
@@ -656,10 +673,12 @@ def _frame_timing(
 
 
 def _frame_timestamp(frame: dict[str, Any], position: int) -> Decimal:
-    for key in ("best_effort_timestamp_time", "pts_time"):
-        value = _finite_decimal(frame.get(key))
-        if value is not None:
-            return value
+    timestamp = frame.get("pts_time")
+    if timestamp in (None, "", "N/A"):
+        timestamp = frame.get("best_effort_timestamp_time")
+    value = _finite_decimal(timestamp)
+    if value is not None:
+        return value
     raise VideoRebuildError(
         f"ffprobe не вернул PTS либо best_effort_timestamp для кадра {position}."
     )
@@ -786,6 +805,7 @@ def _run_ffmpeg(
         "-loglevel",
         "error",
         "-nostdin",
+        "-xerror",
         "-f",
         "concat",
         "-safe",
@@ -901,20 +921,23 @@ def _run_command(
         logger.exception("Не удалось запустить %s.", operation)
         raise VideoRebuildError(f"Не удалось запустить {operation}.") from exc
     elapsed = time.monotonic() - started_at
-    if completed.returncode != 0:
-        reason = _failure_reason(completed.stderr or "")
-        detail = ": ".join(filter(None, (reason.value, _stderr_tail(completed.stderr))))
+    # Все вызовы FFmpeg и ffprobe ограничены уровнем error. Даже при коде 0
+    # декодер может сообщить о пропущенном кадре и вернуть неполные данные.
+    stderr = completed.stderr or ""
+    if completed.returncode != 0 or stderr.strip():
+        reason = _failure_reason(stderr)
+        detail = ": ".join(filter(None, (reason.value, _stderr_tail(stderr))))
+        status = f"{operation} завершился с кодом {completed.returncode}"
+        if completed.returncode == 0:
+            status += " и сообщил об ошибке"
         logger.error(
-            "%s завершился с кодом %s за %.3f с: %s",
-            operation,
-            completed.returncode,
+            "%s за %.3f с: %s",
+            status,
             elapsed,
             detail or "описание ошибки отсутствует",
         )
         suffix = f": {detail}" if detail else "."
-        raise _CommandFailedError(
-            f"{operation} завершился с кодом {completed.returncode}{suffix}", reason
-        )
+        raise _CommandFailedError(f"{status}{suffix}", reason)
     logger.info("%s завершён успешно за %.3f с.", operation, elapsed)
     return completed
 
