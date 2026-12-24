@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import ntpath
 import os
 import uuid
 from pathlib import Path
@@ -17,6 +18,7 @@ from frame_sorter.analysis import ALGORITHM_VERSION
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.io_utils import (
     STATE_DIRECTORY_NAME,
+    PlanExpectation,
     atomic_write_json,
     atomic_write_text,
     file_sha256,
@@ -25,9 +27,10 @@ from frame_sorter.io_utils import (
     metadata_path_for,
     natural_name_key,
     snapshot_digest,
+    transaction_kind,
     validate_frames_directory,
 )
-from frame_sorter.models import FrameSequence, RenamePreview, RenameResult
+from frame_sorter.models import AnalysisSettings, FrameSequence, RenamePreview, RenameResult
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 LOCK_FILE_NAME = ".frame-sort.lock"
@@ -49,9 +52,11 @@ TARGET_ROLLBACK_PHASES = frozenset(
 )
 
 
-def preview_rename(folder: str | Path, csv_path: str | Path) -> RenamePreview:
+def preview_rename(
+    folder: str | Path, csv_path: str | Path, *, expected: PlanExpectation | None = None
+) -> RenamePreview:
     """Полностью проверяет план без изменения исходных файлов."""
-    sequence, plan, metadata = _validated_plan(folder, csv_path)
+    sequence, plan, metadata = _validated_plan(folder, csv_path, expected)
     changes = [(source, target) for source, target in plan if source != target]
     return RenamePreview(
         folder=sequence.folder,
@@ -68,13 +73,14 @@ def apply_rename(
     csv_path: str | Path,
     *,
     emit_event: ProgressCallback | None = None,
+    expected: PlanExpectation | None = None,
 ) -> RenameResult:
     """Применяет проверенный план в две фазы с журналом и откатом."""
     root = _resolve_folder(folder)
     lock = FileLock(str(root / LOCK_FILE_NAME), timeout=0)
     try:
         with lock:
-            return _apply_locked(root, csv_path, emit_event=emit_event)
+            return _apply_locked(root, csv_path, emit_event=emit_event, expected=expected)
     except Timeout as exc:
         raise TransactionError(f"Каталог уже переименовывается другим процессом: {root}") from exc
 
@@ -88,10 +94,13 @@ def recover_transaction(folder: str | Path, journal_path: str | Path | None = No
         with lock:
             journal = _find_recovery_journal(root, selected)
             data = _read_json(journal)
-            entries = _journal_entries(root, data)
-            status = str(data.get("status", ""))
-            if status in {"completed", "rolled_back"}:
+            status = data.get("status")
+            if status in ("completed", "rolled_back"):
                 raise TransactionError(f"Транзакция уже завершена: {journal}")
+            _validate_rollback_phase(status)
+            if journal.name != f"transaction-{data.get('transaction_id')}.json":
+                raise TransactionError("Идентификатор транзакции не соответствует журналу.")
+            entries = _journal_entries(root, data)
             _rollback_transaction(journal, data, entries, status)
             data["recovered"] = True
             atomic_write_json(journal, data)
@@ -105,8 +114,9 @@ def _apply_locked(
     csv_path: str | Path,
     *,
     emit_event: ProgressCallback | None,
+    expected: PlanExpectation | None,
 ) -> RenameResult:
-    sequence, plan, metadata = _validated_plan(folder, csv_path)
+    sequence, plan, metadata = _validated_plan(folder, csv_path, expected)
     changes = [(source, target) for source, target in plan if source != target]
     transaction_id = uuid.uuid4().hex
     journal_path, journal, entries = _prepare_transaction(
@@ -118,6 +128,7 @@ def _apply_locked(
         transaction_id,
     )
     try:
+        atomic_write_json(journal_path, journal)
         undo_csv = _execute_transaction(
             folder,
             sequence,
@@ -185,11 +196,12 @@ def _prepare_transaction(
         "generation": sequence.transaction_generation + 1,
         "status": "prepared",
         "folder": str(folder),
+        "kind": "undo" if metadata["naming_mode"] == UNDO_NAMING_MODE else "sort",
+        "entry_count": len(entries),
         "plan_id": metadata["plan_id"],
         "csv_path": str(_resolve_csv(csv_path)),
         "entries": entries,
     }
-    atomic_write_json(journal_path, journal)
     return journal_path, journal, entries
 
 
@@ -236,15 +248,17 @@ def _execute_transaction(
         emit_start=False,
     )
     _start_phase(journal_path, journal, "verifying")
-    _verify_targets(folder, entries, expected_count=len(sequence.frames))
-    undo_csv = _write_undo_plan(
+    _ensure_temporary_names_available(folder, entries)
+    snapshot = _verify_targets(folder, plan, metadata["snapshot"])
+    undo_csv, undo_plan_id = _write_undo_plan(
         sequence,
         plan,
-        metadata,
+        snapshot,
         transaction_id=transaction_id,
         folder=folder,
     )
     journal["undo_csv_path"] = str(undo_csv)
+    journal["undo_plan_id"] = undo_plan_id
     _set_status(journal_path, journal, "completed")
     return undo_csv
 
@@ -281,6 +295,8 @@ def _rollback_after_failure(
     journal: dict[str, Any],
     error: BaseException,
 ) -> Exception | None:
+    if journal["status"] == "prepared" and not journal_path.exists():
+        return None
     try:
         _rollback_transaction(
             journal_path,
@@ -322,17 +338,106 @@ def _raise_apply_failure(
 
 
 def _validated_plan(
-    folder: str | Path, csv_path: str | Path
+    folder: str | Path, csv_path: str | Path, expected: PlanExpectation | None
 ) -> tuple[FrameSequence, list[tuple[str, str]], dict[str, Any]]:
     sequence = validate_frames_directory(folder)
     plan_path = _resolve_csv(csv_path)
-    metadata = _validated_metadata(sequence, plan_path)
+    if expected is not None and (
+        plan_path.parent != sequence.folder or metadata_path_for(plan_path).is_symlink()
+    ):
+        raise ValidationError("Для веб-операции нужна местная пара плана.")
+    try:
+        csv_bytes = plan_path.read_bytes()
+    except OSError as exc:
+        raise ValidationError(f"Не удалось прочитать CSV {plan_path}: {exc}") from exc
+    metadata = _validated_metadata(sequence, plan_path, csv_bytes)
     target_names = _validated_target_names(metadata, len(sequence.frames))
-    plan = _validated_csv_plan(sequence, plan_path, target_names)
+    plan = _validated_csv_plan(sequence, csv_bytes, target_names)
+    if expected is not None:
+        _check_expected_plan(sequence, plan_path, expected, metadata, plan)
     return sequence, plan, metadata
 
 
-def _validated_metadata(sequence: FrameSequence, plan_path: Path) -> dict[str, Any]:
+def _check_expected_plan(
+    sequence: FrameSequence,
+    path: Path,
+    expected: PlanExpectation,
+    metadata: dict[str, Any],
+    plan: list[tuple[str, str]],
+) -> None:
+    kind = "undo" if metadata["naming_mode"] == UNDO_NAMING_MODE else "sort"
+    if kind != expected.kind:
+        raise ValidationError("Вид плана не соответствует подтверждённой операции.")
+    if kind == "sort":
+        return
+    transaction_id = expected.transaction_id
+    if not transaction_id or sequence.base_transaction_id != transaction_id:
+        raise ValidationError("После выбора обратного плана история переименований изменилась.")
+    root = sequence.folder
+    journal = _read_json(root / STATE_DIRECTORY_NAME / f"transaction-{transaction_id}.json")
+    if (
+        journal.get("status") != "completed"
+        or journal.get("transaction_id") != transaction_id
+        or journal.get("folder") != str(root)
+        or journal.get("undo_csv_path") != str(path)
+        or path != root / f"frame-sort-undo-{transaction_id}.csv"
+        or transaction_kind(root, journal) != "sort"
+    ):
+        raise ValidationError("Журнал не подтверждает последнюю сортировку.")
+    _check_undo_binding(journal, metadata, plan)
+
+
+def check_undo_candidate(path: Path, journal: dict[str, Any], metadata: dict[str, Any]) -> None:
+    """Проверяет связь местной пары с сортировкой без обращения к JPEG."""
+    csv_bytes = path.read_bytes()
+    if (
+        metadata.get("algorithm_version") != UNDO_VERSION
+        or metadata.get("naming_mode") != UNDO_NAMING_MODE
+        or metadata.get("settings") != {"kind": "undo"}
+        or "base_transaction_id" in metadata
+        or metadata.get("csv_sha256") != hashlib.sha256(csv_bytes).hexdigest()
+    ):
+        raise ValidationError("Не подтверждён вид обратного плана или изменён CSV.")
+    rows = sorted(_read_csv_rows(csv_bytes), key=lambda row: row[0])
+    targets = _validated_target_names(metadata, len(rows))
+    if any(position != index for index, (position, _) in enumerate(rows)):
+        raise ValidationError("Нарушен порядок строк обратного CSV.")
+    _check_undo_binding(journal, metadata, [(name, targets[i]) for i, name in rows])
+
+
+def _check_undo_binding(
+    journal: dict[str, Any], metadata: dict[str, Any], plan: list[tuple[str, str]]
+) -> None:
+    digest = metadata.get("snapshot_sha256")
+    rows = [(index, source) for index, (source, _) in enumerate(plan)]
+    if not isinstance(digest, str) or not digest:
+        raise ValidationError("Нет отпечатка снимка обратного плана.")
+    plan_id = _undo_plan_id(journal["transaction_id"], digest, rows)
+    if metadata.get("plan_id") != plan_id or (
+        ("kind" in journal or "undo_plan_id" in journal) and journal.get("undo_plan_id") != plan_id
+    ):
+        raise ValidationError("Обратный план не соответствует выбранной сортировке.")
+    entries = journal.get("entries")
+    reverse = {source: target for source, target in plan if source != target}
+    if (
+        not isinstance(entries, list)
+        or len(entries) != len(reverse)
+        or journal.get("entry_count", len(entries)) != len(entries)
+    ):
+        raise ValidationError("Число обратных переносов не совпадает с журналом.")
+    for entry in entries:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("target"), str)
+            or not isinstance(entry.get("source"), str)
+            or reverse.pop(entry["target"], None) != entry["source"]
+        ):
+            raise ValidationError("Восстанавливаемые имена не соответствуют журналу сортировки.")
+
+
+def _validated_metadata(
+    sequence: FrameSequence, plan_path: Path, csv_bytes: bytes
+) -> dict[str, Any]:
     metadata_path = metadata_path_for(plan_path)
     if not metadata_path.is_file():
         raise ValidationError(f"Не найдены метаданные плана: {metadata_path}")
@@ -344,7 +449,7 @@ def _validated_metadata(sequence: FrameSequence, plan_path: Path) -> dict[str, A
         raise ValidationError("Метаданные не содержат корректный plan_id.")
     if metadata.get("folder") != str(sequence.folder):
         raise ValidationError("CSV был создан для другого каталога.")
-    if metadata.get("csv_sha256") != file_sha256(plan_path):
+    if metadata.get("csv_sha256") != hashlib.sha256(csv_bytes).hexdigest():
         raise ValidationError("CSV изменился после анализа; создайте новый план.")
     current_snapshot = frame_snapshot(sequence, frame_content_hashes(sequence))
     if metadata.get("snapshot_sha256") != snapshot_digest(current_snapshot):
@@ -373,15 +478,26 @@ def _validate_plan_kind(sequence: FrameSequence, metadata: dict[str, Any]) -> No
     if (
         mode != sequence.naming_mode
         or version != ALGORITHM_VERSION
-        or not isinstance(settings, dict)
-        or settings.get("kind") == "undo"
+        or settings != AnalysisSettings().to_dict()
     ):
-        raise ValidationError("Неверная версия или вид плана сортировки. Выполните новый анализ.")
+        raise ValidationError("Неверная версия, вид или параметры плана сортировки. Выполните новый анализ.")
     if (
         "base_transaction_id" not in metadata
         or metadata["base_transaction_id"] != sequence.base_transaction_id
     ):
         raise ValidationError("План не соответствует истории переименований. Выполните новый анализ.")
+
+
+def _safe_jpeg_name(name: object) -> bool:
+    """Проверяет компонент пути Windows, в том числе предел в 255 единиц UTF-16."""
+    if not isinstance(name, str) or ntpath.isreserved(name):
+        return False
+    path = Path(name)
+    try:
+        length = len(name.encode("utf-16-le")) // 2
+    except UnicodeError:
+        return False
+    return path.name == name and length <= 255 and path.suffix.casefold() in {".jpg", ".jpeg"}
 
 
 def _validated_target_names(
@@ -390,13 +506,7 @@ def _validated_target_names(
     target_names = metadata.get("target_names")
     if not isinstance(target_names, list) or len(target_names) != frame_count:
         raise ValidationError("Метаданные не содержат полный список итоговых имён.")
-    if any(
-        not isinstance(name, str)
-        or not name
-        or Path(name).name != name
-        or Path(name).suffix.casefold() not in {".jpg", ".jpeg"}
-        for name in target_names
-    ):
+    if not all(map(_safe_jpeg_name, target_names)):
         raise ValidationError("Метаданные содержат небезопасное итоговое имя.")
     if len({name.casefold() for name in target_names}) != len(target_names):
         raise ValidationError("Итоговые имена должны быть уникальны без учёта регистра.")
@@ -405,10 +515,10 @@ def _validated_target_names(
 
 def _validated_csv_plan(
     sequence: FrameSequence,
-    plan_path: Path,
+    csv_bytes: bytes,
     target_names: list[str],
 ) -> list[tuple[str, str]]:
-    rows = _read_csv_rows(plan_path)
+    rows = _read_csv_rows(csv_bytes)
     expected_positions = set(range(len(sequence.frames)))
     positions = {position for position, _name in rows}
     if positions != expected_positions or len(rows) != len(sequence.frames):
@@ -438,9 +548,9 @@ def _ensure_targets_available(
             raise ValidationError(f"Итоговое имя уже занято чужим файлом: {target}")
 
 
-def _read_csv_rows(path: Path) -> list[tuple[int, str]]:
+def _read_csv_rows(csv_bytes: bytes) -> list[tuple[int, str]]:
     try:
-        with path.open("r", encoding="utf-8", newline="") as stream:
+        with io.StringIO(csv_bytes.decode("utf-8"), newline="") as stream:
             reader = csv.DictReader(stream)
             if reader.fieldnames != ["position", "source_filename"]:
                 raise ValidationError(
@@ -465,20 +575,20 @@ def _read_csv_rows(path: Path) -> list[tuple[int, str]]:
                     )
                 rows.append((position, name))
     except UnicodeError as exc:
-        raise ValidationError(f"CSV должен быть UTF-8 без BOM: {path}") from exc
-    except OSError as exc:
-        raise ValidationError(f"Не удалось прочитать CSV {path}: {exc}") from exc
+        raise ValidationError("CSV должен быть UTF-8 без BOM.") from exc
+    except csv.Error as exc:
+        raise ValidationError(f"Ошибка формата CSV: {exc}") from exc
     return rows
 
 
 def _write_undo_plan(
     sequence: FrameSequence,
     plan: list[tuple[str, str]],
-    source_metadata: dict[str, Any],
+    current_snapshot: list[dict[str, int | str]],
     *,
     transaction_id: str,
     folder: Path,
-) -> Path:
+) -> tuple[Path, str]:
     target_for_source = dict(plan)
     rows = [(frame.index, target_for_source[frame.name]) for frame in sequence.frames]
     undo_csv = folder / f"frame-sort-undo-{transaction_id}.csv"
@@ -486,40 +596,10 @@ def _write_undo_plan(
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(("position", "source_filename"))
     writer.writerows(rows)
-    atomic_write_text(undo_csv, output.getvalue())
-    source_hashes = {
-        str(item["name"]): str(item["sha256"])
-        for item in source_metadata["snapshot"]
-    }
-    hash_by_target = {
-        target: source_hashes[source]
-        for source, target in plan
-    }
-    current_snapshot: list[dict[str, int | str]] = []
-    final_names = sorted(
-        (target for _source, target in plan),
-        key=lambda name: natural_name_key(name),
-    )
-    for name in final_names:
-        path = folder / name
-        stat = path.stat()
-        current_snapshot.append(
-            {
-                "name": name,
-                "size": stat.st_size,
-                "mtime_ns": stat.st_mtime_ns,
-                "sha256": hash_by_target[name],
-            }
-        )
-    payload = {
-        "kind": "undo",
-        "source_transaction_id": transaction_id,
-        "snapshot_sha256": snapshot_digest(current_snapshot),
-        "rows": rows,
-    }
-    plan_id = hashlib.sha256(
-        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+    csv_text = output.getvalue()
+    atomic_write_text(undo_csv, csv_text)
+    digest = snapshot_digest(current_snapshot)
+    plan_id = _undo_plan_id(transaction_id, digest, rows)
     metadata = {
         "schema_version": 1,
         "algorithm_version": UNDO_VERSION,
@@ -528,36 +608,55 @@ def _write_undo_plan(
         "naming_mode": UNDO_NAMING_MODE,
         "target_names": [frame.name for frame in sequence.frames],
         "frame_count": len(sequence.frames),
-        "csv_sha256": file_sha256(undo_csv),
-        "snapshot_sha256": snapshot_digest(current_snapshot),
+        "csv_sha256": hashlib.sha256(csv_text.encode("utf-8")).hexdigest(),
+        "snapshot_sha256": digest,
         "snapshot": current_snapshot,
         "settings": {"kind": "undo"},
         "summary": {"moved_count": sum(source != target for source, target in plan)},
     }
     atomic_write_json(metadata_path_for(undo_csv), metadata)
-    return undo_csv
+    return undo_csv, plan_id
 
 
-def _verify_targets(folder: Path, entries: list[dict[str, Any]], expected_count: int) -> None:
-    jpeg_count = sum(
-        1
-        for item in os.scandir(folder)
-        if item.is_file(follow_symlinks=False)
-        and Path(item.name).suffix.casefold() in {".jpg", ".jpeg"}
-    )
-    if jpeg_count != expected_count:
-        raise TransactionError(
-            f"После переименования ожидалось {expected_count} JPEG, найдено {jpeg_count}."
-        )
-    for entry in entries:
-        temporary = folder / str(entry["temporary"])
-        target = folder / str(entry["target"])
-        if temporary.exists() or not target.is_file():
-            raise TransactionError(f"Не завершено итоговое имя: {target.name}")
-        if target.stat().st_size != int(entry["size"]):
-            raise TransactionError(f"Изменился размер файла: {target.name}")
-        if file_sha256(target) != str(entry["sha256"]):
-            raise TransactionError(f"Изменилось содержимое файла: {target.name}")
+def _undo_plan_id(
+    transaction_id: str, snapshot_sha256: str, rows: list[tuple[int, str]]
+) -> str:
+    payload = {
+        "kind": "undo",
+        "source_transaction_id": transaction_id,
+        "snapshot_sha256": snapshot_sha256,
+        "rows": rows,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _verify_targets(
+    folder: Path,
+    plan: list[tuple[str, str]],
+    snapshot: list[dict[str, Any]],
+) -> list[dict[str, int | str]]:
+    """Сверяет и изменённые, и сохранённые имена до публикации обратной пары."""
+    original = {item["name"]: item for item in snapshot}
+    expected = {target: original[source] for source, target in plan}
+    actual = {
+        path.name for path in folder.iterdir() if path.suffix.casefold() in {".jpg", ".jpeg"}
+    }
+    if actual != expected.keys():
+        raise TransactionError("Набор итоговых JPEG отличается от плана.")
+    verified = []
+    for name in sorted(actual, key=natural_name_key):
+        path = folder / name
+        _verify_journal_file(path, expected[name])
+        stat = path.stat()
+        verified.append({
+            "name": name,
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "sha256": expected[name]["sha256"],
+        })
+    return verified
 
 
 def _rollback_transaction(
@@ -574,11 +673,12 @@ def _rollback_transaction(
     _set_status(journal_path, journal, "rollback_sources")
     _restore_sources(entries)
     _verify_restored_sources(entries)
+    _check_temporary_files(journal_path.parent.parent, journal["transaction_id"], set())
     _set_status(journal_path, journal, "rolled_back")
 
 
 def _validate_rollback_phase(phase: str) -> None:
-    if phase not in ROLLBACK_PHASES:
+    if not isinstance(phase, str) or phase not in ROLLBACK_PHASES:
         raise TransactionError(f"Журнал содержит неизвестный статус: {phase}")
 
 
@@ -635,17 +735,50 @@ def _verify_restored_sources(entries: list[dict[str, Any]]) -> None:
         _verify_journal_file(source, entry)
 
 
+def _check_temporary_files(folder: Path, transaction_id: str, expected: set[str]) -> None:
+    prefix = f".frame-sort-{transaction_id}-".casefold()
+    for path in folder.iterdir():
+        name = path.name.casefold()
+        if name.startswith(prefix) and name.endswith(".tmp") and name not in expected:
+            raise TransactionError(f"Неучтённый временный файл транзакции: {path.name}")
+
+
+def _check_journal_entry(raw: Any, temporary: str) -> None:
+    if not isinstance(raw, dict) or raw.get("temporary") != temporary:
+        raise TransactionError("Журнал содержит некорректную операцию.")
+    for key in ("source", "target"):
+        if not _safe_jpeg_name(raw.get(key)):
+            raise TransactionError("Журнал содержит небезопасное имя файла.")
+    size = raw.get("size")
+    digest = raw.get("sha256")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise TransactionError("Журнал содержит неверный размер файла.")
+    if not isinstance(digest, str) or len(digest) != 64 or any(
+        digit not in "0123456789abcdef" for digit in digest
+    ):
+        raise TransactionError("В журнале отсутствует или повреждён SHA-256 файла.")
+
+
 def _journal_entries(folder: Path, journal: dict[str, Any]) -> list[dict[str, Any]]:
+    transaction_id = journal.get("transaction_id")
+    if (
+        journal.get("folder") != str(folder)
+        or journal.get("schema_version") != 1
+        or not isinstance(transaction_id, str)
+        or not transaction_id
+        or ntpath.isreserved(transaction_id)
+        or Path(transaction_id).name != transaction_id
+    ):
+        raise TransactionError("Журнал не соответствует каталогу или формату транзакции.")
     entries: list[dict[str, Any]] = []
     raw_entries = journal.get("entries")
     if not isinstance(raw_entries, list):
         raise TransactionError("Журнал не содержит список операций.")
-    for raw in raw_entries:
-        if not isinstance(raw, dict):
-            raise TransactionError("Журнал содержит некорректную операцию.")
-        names = [raw.get(key) for key in ("source", "temporary", "target")]
-        if any(not isinstance(name, str) or Path(name).name != name for name in names):
-            raise TransactionError("Журнал содержит небезопасное имя файла.")
+    count = journal.get("entry_count", len(raw_entries))
+    if type(count) is not int or count != len(raw_entries):
+        raise TransactionError("Число операций в журнале не соответствует записям.")
+    for index, raw in enumerate(raw_entries):
+        _check_journal_entry(raw, f".frame-sort-{transaction_id}-{index:08d}.tmp")
         entries.append(
             {
                 **raw,
@@ -654,6 +787,10 @@ def _journal_entries(folder: Path, journal: dict[str, Any]) -> list[dict[str, An
                 "target_path": folder / str(raw["target"]),
             }
         )
+    for field in ("source", "target"):
+        if len({entry[field].casefold() for entry in entries}) != count:
+            raise TransactionError("Журнал содержит повторные имена файлов.")
+    _check_temporary_files(folder, transaction_id, {e["temporary"].casefold() for e in entries})
     return entries
 
 
@@ -667,7 +804,7 @@ def _find_recovery_journal(folder: Path, selected: Path | None) -> Path:
     candidates: list[Path] = []
     for path in sorted(state_dir.glob("transaction-*.json"), reverse=True):
         data = _read_json(path)
-        if data.get("status") not in {"completed", "rolled_back"}:
+        if data.get("status") not in ("completed", "rolled_back"):
             candidates.append(path)
     if len(candidates) != 1:
         raise TransactionError(
@@ -726,7 +863,7 @@ def _replace(source: Path, target: Path) -> None:
 
 def _verify_journal_file(path: Path, entry: dict[str, Any]) -> None:
     """Не принимает посторонний файл за часть восстанавливаемой транзакции."""
-    if not path.is_file() or path.stat().st_size != int(entry["size"]):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != int(entry["size"]):
         raise TransactionError(f"Файл транзакции не совпадает с журналом: {path.name}")
     if file_sha256(path) != str(entry["sha256"]):
         raise TransactionError(f"Содержимое не совпадает с журналом: {path.name}")

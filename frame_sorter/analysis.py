@@ -17,7 +17,6 @@ from frame_sorter.exceptions import AnalysisCancelledError, ValidationError
 from frame_sorter.io_utils import (
     atomic_write_json,
     atomic_write_text,
-    file_sha256,
     frame_snapshot,
     metadata_path_for,
     snapshot_digest,
@@ -65,8 +64,9 @@ def analyze_frames(
     cancel_check: CancelCheck | None = None,
 ) -> AnalysisResult:
     """Анализирует каталог и атомарно публикует CSV-перестановку."""
-    active_settings = settings or AnalysisSettings()
-    _validate_settings(active_settings)
+    active_settings = AnalysisSettings()
+    if settings is not None:
+        _validate_settings(settings)
     sequence = validate_frames_directory(folder)
     csv_path = _resolve_output_path(sequence, output_csv)
     metadata_path = metadata_path_for(csv_path)
@@ -414,7 +414,8 @@ def _publish_plan(
     writer.writerow(("position", "source_filename"))
     for position, source_index in enumerate(order):
         writer.writerow((position, sequence.frames[source_index].name))
-    atomic_write_text(csv_path, output.getvalue())
+    csv_text = output.getvalue()
+    atomic_write_text(csv_path, csv_text)
     metadata: dict[str, Any] = {
         "schema_version": 1,
         "algorithm_version": ALGORITHM_VERSION,
@@ -424,7 +425,7 @@ def _publish_plan(
         "naming_mode": sequence.naming_mode,
         "target_names": list(sequence.target_names),
         "frame_count": len(sequence.frames),
-        "csv_sha256": file_sha256(csv_path),
+        "csv_sha256": hashlib.sha256(csv_text.encode("utf-8")).hexdigest(),
         "snapshot_sha256": snapshot_digest(snapshot),
         "snapshot": snapshot,
         "settings": settings.to_dict(),
@@ -455,14 +456,13 @@ def _publish_plan(
 def _resolve_output_path(
     sequence: FrameSequence, output_csv: str | Path | None
 ) -> Path:
-    if output_csv is None:
-        return sequence.folder / DEFAULT_PLAN_NAME
-    path = Path(output_csv).expanduser()
+    path = sequence.folder / DEFAULT_PLAN_NAME if output_csv is None else Path(output_csv).expanduser()
     if path.suffix.casefold() != ".csv":
         raise ValidationError("Путь результата должен иметь расширение .csv.")
-    if not path.is_absolute():
-        path = Path.cwd() / path
-    return path.resolve(strict=False)
+    path = path.parent.resolve(strict=False) / path.name
+    if path.is_symlink():
+        raise ValidationError("Путь результата не должен быть символьной ссылкой.")
+    return path
 
 
 def _plan_id(
@@ -485,41 +485,11 @@ def _plan_id(
 
 
 def _validate_settings(settings: AnalysisSettings) -> None:
-    if settings.thumbnail_width < 8 or settings.thumbnail_height < 8:
-        raise ValidationError("Размер миниатюры слишком мал.")
-    if settings.hash_width < 4:
-        raise ValidationError("Ширина dHash слишком мала.")
-    if settings.max_lookback < 2 or settings.candidate_count < 1:
-        raise ValidationError("Локальное окно и число кандидатов должны быть положительными.")
-    if (
-        not settings.strict_return_lags
-        or any(
-            not isinstance(lag, int)
-            or isinstance(lag, bool)
-            or lag < 2
-            or lag > settings.max_lookback
-            for lag in settings.strict_return_lags
-        )
-        or len(set(settings.strict_return_lags)) != len(settings.strict_return_lags)
-    ):
-        raise ValidationError(
-            "Строгие лаги возврата должны быть уникальны и входить в окно анализа."
-        )
-    if (
-        not np.isfinite(settings.strict_max_thumbnail_mae)
-        or settings.strict_max_thumbnail_mae <= 0
-        or settings.strict_max_thumbnail_mae > settings.max_thumbnail_mae
-        or settings.strict_max_hash_distance < 0
-        or settings.strict_max_hash_distance > settings.max_hash_distance
-    ):
-        raise ValidationError(
-            "Строгие пороги сходства должны быть положительными и не шире общих."
-        )
-    ratio_is_valid = np.isfinite(settings.bypass_ratio) & np.greater(
-        settings.bypass_ratio, 0
-    ) & np.less(settings.bypass_ratio, 1)
-    if not bool(ratio_is_valid):
-        raise ValidationError("Коэффициент обхода должен быть между 0 и 1.")
+    defaults = AnalysisSettings()
+    if settings.bypass_ratio != defaults.bypass_ratio:
+        raise ValidationError(f"Коэффициент обхода не соответствует {ALGORITHM_VERSION}.")
+    if settings != defaults:
+        raise ValidationError(f"Параметры анализа не соответствуют {ALGORITHM_VERSION}.")
 
 
 def _mae(left: np.ndarray, right: np.ndarray) -> float:

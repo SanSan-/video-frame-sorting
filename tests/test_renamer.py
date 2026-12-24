@@ -39,12 +39,18 @@ def test_apply_preserves_content_and_undo_restores_names(
     assert sorted(renamed.values()) == original_multiset
     assert result.renamed_count > 0
     assert result.undo_csv_path.is_file()
-    assert json.loads(result.journal_path.read_text(encoding="utf-8"))["status"] == "completed"
+    journal = json.loads(result.journal_path.read_text(encoding="utf-8"))
+    assert journal["status"] == "completed"
+    assert journal["entry_count"] == result.renamed_count
+    assert journal["kind"] == "sort"
+    undo = json.loads(renamer.metadata_path_for(result.undo_csv_path).read_text(encoding="utf-8"))
+    assert journal["undo_plan_id"] == undo["plan_id"]
     assert not list(frame_directory.glob(".frame-sort-*.tmp"))
 
     preview = preview_rename(frame_directory, result.undo_csv_path)
     assert preview.rename_count == result.renamed_count
-    apply_rename(frame_directory, result.undo_csv_path)
+    restored = apply_rename(frame_directory, result.undo_csv_path)
+    assert json.loads(restored.journal_path.read_text(encoding="utf-8"))["kind"] == "undo"
     assert content_hashes(frame_directory) == original
 
 
@@ -204,6 +210,50 @@ def test_plan_algorithm_is_checked_before_transaction(
     assert not (frame_directory / ".frame-sort-state").exists()
     assert not list(frame_directory.glob(".frame-sort-*.tmp"))
     assert not list(frame_directory.glob("frame-sort-undo-*.csv"))
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+@pytest.mark.parametrize(
+    "field", ["settings", "bad?.jpg", "CON.jpg", "имя:2.jpg", "a" * 252 + ".jpg"]
+)
+def test_invalid_sort_inputs_fail_before_journal(
+    frame_directory: Path, operation, field: str
+) -> None:
+    plan = analyze_folder(frame_directory)
+    metadata = json.loads(plan.metadata_path.read_text(encoding="utf-8"))
+    if field == "settings":
+        metadata["settings"]["jump_multiplier"] = 3
+    else:
+        metadata["target_names"][0] = field
+    renamer.atomic_write_json(plan.metadata_path, metadata)
+    before = _rename_files(frame_directory)
+
+    with pytest.raises(ValidationError):
+        operation(frame_directory, plan.csv_path)
+
+    assert _rename_files(frame_directory) == before
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+def test_csv_replaced_after_digest_uses_verified_bytes(
+    frame_directory: Path, operation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = analyze_folder(frame_directory)
+    count = preview_rename(frame_directory, plan.csv_path).rename_count
+    assert count > 0
+    hashes = renamer.frame_content_hashes
+
+    def replace_csv(sequence):
+        rows = "".join(f"{f.index},{f.name}\n" for f in sequence.frames)
+        renamer.atomic_write_text(plan.csv_path, "position,source_filename\n" + rows)
+        return hashes(sequence)
+
+    monkeypatch.setattr(renamer, "frame_content_hashes", replace_csv)
+    result = operation(frame_directory, plan.csv_path)
+
+    assert (result.rename_count if operation is preview_rename else result.renamed_count) == count
+    with pytest.raises(ValidationError):
+        preview_rename(frame_directory, plan.csv_path)
 
 
 def test_csv_with_extra_field_is_rejected(
@@ -394,6 +444,143 @@ def test_recovery_resumes_each_transaction_phase(
     assert (folder / "b.jpg").read_bytes() == originals["b"]
     assert not list(folder.glob(".frame-sort-*.tmp"))
     assert json.loads(journal_path.read_text(encoding="utf-8"))["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+@pytest.mark.parametrize("published", [True, False])
+def test_failure_writing_prepared_journal(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, error, published: bool
+) -> None:
+    plan = analyze_folder(frame_directory)
+    before = content_hashes(frame_directory)
+    write = renamer.atomic_write_json
+
+    def interrupt(path: Path, data: dict) -> None:
+        if data.get("status") == "prepared":
+            if published:
+                write(path, data)
+            raise error("сбой при подготовке журнала")
+        write(path, data)
+
+    monkeypatch.setattr(renamer, "atomic_write_json", interrupt)
+    expected = KeyboardInterrupt if error is KeyboardInterrupt else TransactionError
+    with pytest.raises(expected):
+        apply_rename(frame_directory, plan.csv_path)
+
+    journals = list(frame_directory.glob(".frame-sort-state/*.json"))
+    assert len(journals) == int(published)
+    if published:
+        assert json.loads(journals[0].read_text(encoding="utf-8"))["status"] == "rolled_back"
+    assert not list(frame_directory.glob(".frame-sort-*.tmp"))
+    assert content_hashes(frame_directory) == before
+    preview_rename(frame_directory, plan.csv_path)
+
+
+def test_no_moves_still_verifies_every_file(frame_directory: Path) -> None:
+    plan = analyze_folder(frame_directory)
+    apply_rename(frame_directory, plan.csv_path)
+    before = content_hashes(frame_directory)
+    sorted_plan = analyze_folder(frame_directory)
+    result = apply_rename(frame_directory, sorted_plan.csv_path)
+    assert result.renamed_count == 0
+    assert content_hashes(frame_directory) == before
+    assert not list(frame_directory.glob(".frame-sort-*.tmp"))
+    assert preview_rename(frame_directory, result.undo_csv_path).rename_count == 0
+
+
+@pytest.mark.parametrize("same_size", [True, False])
+def test_unchanged_name_modified_in_phase_two_fails_verification(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, same_size: bool
+) -> None:
+    plan = analyze_folder(frame_directory)
+    original = content_hashes(frame_directory)
+    replace = renamer._replace
+    changed = None
+
+    def change_untouched(source: Path, target: Path) -> None:
+        nonlocal changed
+        if source.suffix == ".tmp" and changed is None:
+            unchanged = list(frame_directory.glob("*.jpg"))
+            assert len(unchanged) == 5
+            changed = unchanged[0]
+            stat = changed.stat()
+            data = bytearray(changed.read_bytes())
+            if same_size:
+                data[-1] ^= 1
+            else:
+                data.pop()
+            changed.write_bytes(data)
+            os.utime(changed, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        replace(source, target)
+
+    monkeypatch.setattr(renamer, "_replace", change_untouched)
+    with pytest.raises(TransactionError, match="восстановлены"):
+        apply_rename(frame_directory, plan.csv_path)
+    assert changed is not None
+    assert not list(frame_directory.glob("frame-sort-undo-*"))
+    actual = content_hashes(frame_directory)
+    assert actual.keys() == original.keys()
+    assert {name for name in original if original[name] != actual[name]} == {changed.name}
+    journal = next(frame_directory.glob(".frame-sort-state/*.json"))
+    assert json.loads(journal.read_text(encoding="utf-8"))["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_incomplete_entries_keep_recovery_materials(tmp_path: Path, legacy: bool) -> None:
+    folder, path, _ = _create_recovery_case(
+        tmp_path, "phase1", {"a.jpg": "a", ".frame-sort-recovery-00000001.tmp": "b"}
+    )
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not legacy:
+        data["entry_count"] = len(data["entries"])
+    data["entries"].pop()
+    renamer.atomic_write_json(path, data)
+    before = _rename_files(folder)
+    with pytest.raises(TransactionError):
+        renamer.recover_transaction(folder)
+    assert before == _rename_files(folder)
+    with pytest.raises(TransactionError, match="незавершённая"):
+        analyze_folder(folder)
+
+
+@pytest.mark.parametrize("status", ["completed", "rolled_back"])
+def test_terminal_journal_cannot_be_recovered(tmp_path: Path, status: str) -> None:
+    folder, path, _ = _create_recovery_case(tmp_path, status, {"a.jpg": "a", "b.jpg": "b"})
+    before = _rename_files(folder)
+    with pytest.raises(TransactionError, match="уже завершена"):
+        renamer.recover_transaction(folder, path)
+    assert before == _rename_files(folder)
+
+
+def test_busy_lock_blocks_apply_and_recovery(frame_directory: Path) -> None:
+    plan = analyze_folder(frame_directory)
+    before = _rename_files(frame_directory)
+    with renamer.FileLock(str(frame_directory / renamer.LOCK_FILE_NAME)):
+        with pytest.raises(TransactionError, match="другим процессом"):
+            apply_rename(frame_directory, plan.csv_path)
+        with pytest.raises(TransactionError, match="другим процессом"):
+            renamer.recover_transaction(frame_directory)
+    assert before == _rename_files(frame_directory)
+
+
+def test_recovery_resumes_interrupted_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder, path, originals = _create_recovery_case(
+        tmp_path, "phase2", {"a.jpg": "b", "b.jpg": "a"}
+    )
+    replace = renamer._replace
+
+    def interrupt(source: Path, target: Path) -> None:
+        replace(source, target)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "_replace", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            renamer.recover_transaction(folder)
+    assert json.loads(path.read_text(encoding="utf-8"))["status"] == "rollback_targets"
+    renamer.recover_transaction(folder)
+    for name, data in originals.items():
+        assert (folder / f"{name}.jpg").read_bytes() == data
 
 
 def test_recovery_rejects_unknown_status(tmp_path: Path) -> None:

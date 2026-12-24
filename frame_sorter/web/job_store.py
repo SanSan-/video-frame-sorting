@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections import deque
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,6 +18,23 @@ DEFAULT_BUSY_TIMEOUT_MS = 5_000
 DEFAULT_MAX_LOG_LINES = 250
 RECOVERY_ERROR = "Задача была прервана перезапуском приложения."
 _JOB_SNAPSHOT_LABEL = "Snapshot задачи"
+
+
+class JobLog:
+    """Хранит последние строки журнала, различая строку и целое сообщение."""
+
+    def __init__(self, messages: Iterable[str] = ()) -> None:
+        self._lines: deque[str] = deque(maxlen=DEFAULT_MAX_LOG_LINES)
+        self.last_message: str | None = None
+        for message in messages:
+            self.append(str(message))
+
+    def append(self, message: str) -> None:
+        self.last_message = message
+        self._lines.extend(message.splitlines() or ("",))
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._lines)
 
 
 class SQLiteJobStore:
@@ -67,6 +85,8 @@ class SQLiteJobStore:
         if not job_id:
             raise ValueError("Snapshot задачи должен содержать job_id.")
         normalized.pop("events", None)
+        if "logs" in normalized:
+            normalized["logs"] = list(JobLog(normalized["logs"]))
         normalized_events = _normalize_events(events)
         created_at = _number(normalized.get("created_at"), "created_at")
         updated_at = _number(normalized.get("updated_at"), "updated_at")
@@ -165,11 +185,8 @@ class SQLiteJobStore:
                     "message": f"Ошибка: {message}",
                     "error": message,
                 }
-                logs = [
-                    str(line)
-                    for line in snapshot.get("logs", [])[-(DEFAULT_MAX_LOG_LINES - 1) :]
-                ]
-                if not logs or logs[-1] != terminal_event["message"]:
+                logs = JobLog(snapshot.get("logs", []))
+                if logs.last_message != terminal_event["message"]:
                     logs.append(str(terminal_event["message"]))
                 snapshot.update(
                     status="interrupted",
@@ -177,7 +194,7 @@ class SQLiteJobStore:
                     terminal=True,
                     message=terminal_event["message"],
                     error=message,
-                    logs=logs,
+                    logs=list(logs),
                     updated_at=completed_at,
                     completed_at=completed_at,
                     latest_event_id=event_id,
@@ -282,6 +299,8 @@ class SQLiteJobStore:
 
     def _load_row(self, row: sqlite3.Row) -> dict[str, Any]:
         snapshot = _json_object(str(row["snapshot_json"]), _JOB_SNAPSHOT_LABEL)
+        if "logs" in snapshot:
+            snapshot["logs"] = list(JobLog(snapshot["logs"]))
         snapshot.update(
             job_id=str(row["job_id"]),
             status=str(row["status"]),

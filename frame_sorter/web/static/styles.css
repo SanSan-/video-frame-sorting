@@ -302,6 +302,18 @@ input:focus {
   text-align: right;
 }
 
+.workflow-warnings:not(:empty) {
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-left: 4px solid var(--warning);
+  border-radius: 12px;
+  background: var(--warning-soft);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
 .stage-list {
   display: flex;
   flex: 1 1 auto;

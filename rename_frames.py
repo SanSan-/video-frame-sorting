@@ -14,6 +14,7 @@ from frame_sorter.service import apply_rename, preview_rename
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         description=(
             "Проверяет CSV-план и только с --apply переименовывает исходные файлы."
         )

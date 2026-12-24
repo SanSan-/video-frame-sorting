@@ -7,6 +7,7 @@ from typing import Any, Callable, Mapping
 
 from frame_sorter.analysis import analyze_frames
 from frame_sorter.exceptions import ValidationError
+from frame_sorter.io_utils import PlanExpectation
 from frame_sorter.models import (
     AnalysisResult,
     AnalysisSettings,
@@ -42,9 +43,11 @@ def analyze_folder(
     )
 
 
-def preview_rename(folder: str | Path, csv_path: str | Path) -> RenamePreview:
+def preview_rename(
+    folder: str | Path, csv_path: str | Path, *, expected: PlanExpectation | None = None
+) -> RenamePreview:
     """Проверяет CSV без изменения исходных имён."""
-    return _preview_rename(folder, csv_path)
+    return _preview_rename(folder, csv_path, expected=expected)
 
 
 def apply_rename(
@@ -52,9 +55,10 @@ def apply_rename(
     csv_path: str | Path,
     *,
     emit_event: ProgressCallback | None = None,
+    expected: PlanExpectation | None = None,
 ) -> RenameResult:
     """Применяет CSV через файловую транзакцию."""
-    return _apply_rename(folder, csv_path, emit_event=emit_event)
+    return _apply_rename(folder, csv_path, emit_event=emit_event, expected=expected)
 
 
 def rebuild_video(

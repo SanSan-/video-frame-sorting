@@ -9,8 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from frame_sorter.analysis import ALGORITHM_VERSION
-from frame_sorter.exceptions import TransactionError
-from frame_sorter.io_utils import TransactionRevision, completed_transactions, metadata_path_for
+from frame_sorter.exceptions import TransactionError, ValidationError
+from frame_sorter.io_utils import (
+    PlanExpectation,
+    TransactionRevision,
+    completed_transactions,
+    metadata_path_for,
+    transaction_kind,
+)
+from frame_sorter.renamer import check_undo_candidate
 
 PLAN_CSV_NAME = "frame-sort-plan.csv"
 UNDO_CSV_GLOB = "frame-sort-undo-*.csv"
@@ -36,6 +43,7 @@ class _TransactionRecord:
     kind: str
     revision: TransactionRevision
     undo_csv_path: Path
+    journal: dict[str, Any]
 
 
 def inspect_folder_artifacts(folder: Path) -> dict[str, Any]:
@@ -209,8 +217,8 @@ def resolve_cached_plan_for_rename(
     return csv_path
 
 
-def require_rebuild_cache(folder: Path) -> Path:
-    """Требует undo CSV последней завершённой сортировки."""
+def select_undo_plan(folder: Path) -> tuple[Path, PlanExpectation]:
+    """Фиксирует выбранную сортировку до постановки задачи в очередь."""
     root = _resolve_folder(folder)
     warnings: list[str] = []
     transaction, blocked = _transaction_state(root, warnings)
@@ -232,7 +240,12 @@ def require_rebuild_cache(folder: Path) -> Path:
         raise WorkflowArtifactError(
             "Последняя сортировка не подтверждена своей полной парой обратного CSV."
         )
-    return candidate.csv_path
+    return candidate.csv_path, PlanExpectation("undo", transaction.revision.transaction_id)
+
+
+def require_rebuild_cache(folder: Path) -> Path:
+    """Требует обратный CSV последней завершённой сортировки."""
+    return select_undo_plan(folder)[0]
 
 
 def require_undo_cache(folder: Path) -> Path:
@@ -309,6 +322,7 @@ def _inspect_pair(
     csv_path: Path,
     label: str,
     warnings: list[str],
+    transaction: _TransactionRecord | None = None,
 ) -> _ArtifactCandidate | None:
     metadata_path = metadata_path_for(csv_path)
     csv_exists = _is_regular_file(csv_path)
@@ -320,6 +334,14 @@ def _inspect_pair(
         warnings.append(f"Неполная пара {label}: отсутствует {missing}.")
         return None
     metadata = _diagnose_metadata(root, metadata_path, warnings)
+    if transaction is not None:
+        if metadata is None:
+            return None
+        try:
+            check_undo_candidate(csv_path, transaction.journal, metadata)
+        except (ValidationError, OSError) as exc:
+            warnings.append(f"Обратная пара {csv_path.name} не подтверждена: {exc}")
+            return None
     if (
         csv_path.name == PLAN_CSV_NAME
         and metadata is not None
@@ -350,7 +372,7 @@ def _candidate_from_transaction(
             f"Журнал {revision.journal_path.name} указывает неожиданный обратный CSV."
         )
         return None
-    candidate = _inspect_pair(root, expected, "обратного CSV", warnings)
+    candidate = _inspect_pair(root, expected, "обратного CSV", warnings, transaction)
     if candidate is None:
         return None
     return _ArtifactCandidate(
@@ -410,19 +432,15 @@ def _transaction_state(
     root: Path,
     warnings: list[str],
 ) -> tuple[_TransactionRecord | None, bool]:
-    latest: _TransactionRecord | None = None
-    blocked = False
     try:
-        for revision, value in completed_transactions(root):
-            record = _parse_completed_transaction(root, revision, value, warnings)
-            if record is None:
-                blocked = True
-            elif latest is None or revision.order_key > latest.revision.order_key:
-                latest = record
+        latest = max(completed_transactions(root), key=lambda item: item[0].order_key, default=None)
+        if latest is None:
+            return None, False
+        record = _parse_completed_transaction(root, *latest, warnings)
+        return record, record is None
     except TransactionError as exc:
         warnings.append(str(exc))
-        blocked = True
-    return latest, blocked
+        return None, True
 
 
 def _parse_completed_transaction(
@@ -438,15 +456,16 @@ def _parse_completed_transaction(
         )
         return None
     try:
-        csv_path = _record_csv_path(root, value.get("csv_path"))
+        source = value.get("csv_path")
+        if not isinstance(source, str) or not Path(source).is_absolute() or Path(source).suffix.lower() != ".csv":
+            raise WorkflowArtifactError("ожидался абсолютный путь исходного CSV")
         undo_csv_path = _record_csv_path(root, value.get("undo_csv_path"))
     except WorkflowArtifactError as exc:
         warnings.append(
             f"Журнал {journal_path.name} содержит небезопасный путь: {exc}"
         )
         return None
-    kind = "undo" if csv_path.name.startswith("frame-sort-undo-") else "sort"
-    return _TransactionRecord(kind=kind, revision=revision, undo_csv_path=undo_csv_path)
+    return _TransactionRecord(transaction_kind(root, value), revision, undo_csv_path, value)
 
 
 def _record_csv_path(
@@ -488,4 +507,5 @@ __all__ = [
     "require_rebuild_cache",
     "require_undo_cache",
     "resolve_cached_plan_for_rename",
+    "select_undo_plan",
 ]

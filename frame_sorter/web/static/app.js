@@ -12,6 +12,7 @@ const renameButton = document.querySelector("#rename");
 const undoButton = document.querySelector("#undo");
 const rebuildButton = document.querySelector("#rebuild");
 const workflowSummary = document.querySelector("#workflowSummary");
+const workflowWarnings = document.querySelector("#workflowWarnings");
 const statusNode = document.querySelector("#status");
 const progressNode = document.querySelector("#progress");
 const progressBar = document.querySelector("#bar");
@@ -61,9 +62,8 @@ const state = {
   refreshGeneration: 0,
   lastRefreshedFolder: "",
   currentJob: null,
-  eventSource: null,
-  eventCursor: 0,
-  pollTimer: null,
+  subscription: null,
+  pageHidden: false,
   refreshedTerminalJobId: null,
   logLines: [],
 };
@@ -130,17 +130,18 @@ function renderStage(key) {
   view.artifact.title = artifact;
 }
 
+function stageCompleted(key) {
+  return state.workflow?.stages?.[key]?.state === "completed";
+}
+
 function updateActionLabels(actions) {
-  const analysisReady = stageTone(state.workflow?.stages?.analysis?.state) === "success";
-  const renameReady = stageTone(state.workflow?.stages?.rename?.state) === "success";
-  const rebuildDone = stageTone(state.workflow?.stages?.rebuild?.state) === "success";
   let analysisLabel = "Создать CSV";
-  if (analysisReady) {
+  if (stageCompleted("analysis")) {
     analysisLabel = actions.analyze ? "Пересоздать CSV" : "CSV готов";
   }
   analyzeButton.textContent = analysisLabel;
-  renameButton.textContent = renameReady && !actions.rename ? "Переименовано" : "Переименовать";
-  rebuildButton.textContent = rebuildDone && actions.rebuild ? "Собрать ещё MP4" : "Собрать MP4";
+  renameButton.textContent = stageCompleted("rename") && !actions.rename ? "Переименовано" : "Переименовать";
+  rebuildButton.textContent = stageCompleted("rebuild") && actions.rebuild ? "Собрать ещё MP4" : "Собрать MP4";
 }
 
 function updateInteractionState() {
@@ -170,10 +171,8 @@ function renderWorkflow() {
   } else if (!state.workflow) {
     workflowSummary.textContent = folderPath() ? "Требуется обновление" : "Каталог не выбран";
   } else {
-    const ready = Object.keys(STAGES).filter((key) => (
-      stageTone(state.workflow?.stages?.[key]?.state) === "success"
-    )).length;
-    workflowSummary.textContent = `Подтверждено этапов: ${ready} из 3`;
+    const completed = Object.keys(STAGES).filter(stageCompleted).length;
+    workflowSummary.textContent = `Подтверждено этапов: ${completed} из 3`;
   }
   updateInteractionState();
 }
@@ -261,12 +260,15 @@ function applyWorkflowPayload(payload) {
   const selectedFolder = String(payload.folder || workflow.folder || folderPath()).trim();
   if (selectedFolder) folderInput.value = selectedFolder;
   state.workflow = workflow;
+  const warnings = Array.isArray(workflow.warnings) ? workflow.warnings.join("\n") : "";
+  if (workflowWarnings.textContent !== warnings) workflowWarnings.textContent = warnings;
   state.lastRefreshedFolder = pathKey(selectedFolder);
   renderWorkflow();
 }
 
 function clearWorkflow(clearVideoPaths = false) {
   state.workflow = null;
+  workflowWarnings.textContent = "";
   state.lastRefreshedFolder = "";
   if (clearVideoPaths) {
     originalVideoInput.value = "";
@@ -276,7 +278,6 @@ function clearWorkflow(clearVideoPaths = false) {
 }
 
 function showError(error) {
-  clearPollTimer();
   closeEventStream();
   state.busy = false;
   state.refreshing = false;
@@ -392,18 +393,18 @@ function renderJob(job) {
   updateInteractionState();
 }
 
-function closeEventStream() {
-  if (state.eventSource) {
-    state.eventSource.close();
-    state.eventSource = null;
-  }
+function pauseEventStream() {
+  const subscription = state.subscription;
+  if (!subscription) return;
+  subscription.stream?.close();
+  subscription.stream = null;
+  clearTimeout(subscription.timer);
+  subscription.timer = null;
 }
 
-function clearPollTimer() {
-  if (state.pollTimer !== null) {
-    clearTimeout(state.pollTimer);
-    state.pollTimer = null;
-  }
+function closeEventStream() {
+  pauseEventStream();
+  state.subscription = null;
 }
 
 async function refreshAfterTerminal(job) {
@@ -418,6 +419,7 @@ async function finishJob(jobId) {
   if (String(state.currentJob?.job_id || "") !== String(jobId)) return;
   closeEventStream();
   const job = await loadJob(jobId);
+  if (state.currentJob?.job_id !== jobId) return;
   renderJob(job);
   await refreshAfterTerminal(job);
 }
@@ -453,66 +455,44 @@ function validatedJobId(value) {
 function listenJob(jobId, cursor = 0) {
   closeEventStream();
   const safeJobId = validatedJobId(jobId);
-  state.eventCursor = Math.max(0, Number(cursor) || 0);
-  const safeCursor = Math.floor(state.eventCursor);
+  const safeCursor = Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0;
+  state.subscription = {jobId: safeJobId, cursor: safeCursor, stream: null, timer: null};
+  connectEventStream();
+}
+
+function connectEventStream() {
+  const subscription = state.subscription;
+  if (!subscription || state.pageHidden || subscription.stream) return;
+  subscription.timer = null;
+  const {jobId: safeJobId, cursor: safeCursor} = subscription;
   const streamPath = `/api/stream/${safeJobId}?cursor=${safeCursor}`;
   const stream = new EventSource(streamPath);
-  state.eventSource = stream;
-  let terminalReceived = false;
+  subscription.stream = stream;
   stream.onmessage = (message) => {
-    if (!message.data || String(state.currentJob?.job_id || "") !== safeJobId) return;
-    const receivedId = Number.parseInt(message.lastEventId, 10);
-    if (Number.isFinite(receivedId)) state.eventCursor = Math.max(state.eventCursor, receivedId);
+    if (subscription.stream !== stream || !message.data) return;
+    const receivedId = Number(message.lastEventId);
+    if (!Number.isSafeInteger(receivedId) || receivedId <= subscription.cursor) return;
     try {
       const event = JSON.parse(message.data);
-      terminalReceived = event.type === "done";
+      if (event.job_id && event.job_id !== safeJobId) return;
       applyStreamEvent(safeJobId, event);
+      subscription.cursor = receivedId;
     } catch {
       appendLog("Получено некорректное событие задачи.");
     }
   };
   stream.onerror = () => {
-    stream.close();
-    if (state.eventSource === stream) state.eventSource = null;
-    if (!terminalReceived && state.busy && String(state.currentJob?.job_id || "") === safeJobId) {
-      appendLog("Поток событий прерван, включена проверка состояния задачи.");
-      state.pollTimer = setTimeout(() => pollJob(safeJobId), 900);
-    }
+    if (subscription.stream !== stream) return;
+    pauseEventStream();
+    const notice = "Поток событий прерван, восстанавливаю подключение.";
+    if (state.logLines.at(-1) !== notice) appendLog(notice);
+    subscription.timer = setTimeout(connectEventStream, 900);
   };
-}
-
-async function pollJob(jobId) {
-  clearPollTimer();
-  try {
-    const job = await loadJob(jobId);
-    renderJob(job);
-    state.eventCursor = Math.max(state.eventCursor, Number(job.latest_event_id) || 0);
-    if (job.terminal) {
-      await refreshAfterTerminal(job);
-    } else {
-      state.pollTimer = setTimeout(() => pollJob(jobId), 600);
-    }
-  } catch (error) {
-    showError(error);
-  }
-}
-
-async function watchJob(jobId) {
-  clearPollTimer();
-  closeEventStream();
-  const safeJobId = validatedJobId(jobId);
-  const job = await loadJob(safeJobId);
-  renderJob(job);
-  state.eventCursor = Number(job.latest_event_id) || 0;
-  if (job.terminal) {
-    await refreshAfterTerminal(job);
-  } else {
-    listenJob(safeJobId, state.eventCursor);
-  }
 }
 
 async function startJob(path, payload, message) {
   if (state.busy || state.refreshing || state.pathPickerBusy) return;
+  closeEventStream();
   state.busy = true;
   state.refreshedTerminalJobId = null;
   setTerminalState("running");
@@ -522,7 +502,11 @@ async function startJob(path, payload, message) {
   try {
     const job = await post(path, payload);
     renderJob(job);
-    await watchJob(job.job_id);
+    if (job.terminal) {
+      await refreshAfterTerminal(job);
+    } else {
+      listenJob(job.job_id, job.latest_event_id);
+    }
   } catch (error) {
     showError(error);
   }
@@ -627,9 +611,15 @@ window.addEventListener("unhandledrejection", (event) => {
   setTerminalState("error");
 });
 
-window.addEventListener("beforeunload", () => {
-  clearPollTimer();
-  closeEventStream();
+window.addEventListener("pagehide", () => {
+  state.pageHidden = true;
+  pauseEventStream();
+});
+
+window.addEventListener("pageshow", () => {
+  if (!state.pageHidden) return;
+  state.pageHidden = false;
+  connectEventStream();
 });
 
 async function initialize() {
@@ -645,7 +635,7 @@ async function initialize() {
     await refreshWorkflow({silent: true, preserveStatus: true});
   }
   if (!job.terminal) {
-    listenJob(job.job_id, Number(job.latest_event_id) || 0);
+    listenJob(job.job_id, job.latest_event_id);
   } else {
     state.refreshedTerminalJobId = String(job.job_id);
   }

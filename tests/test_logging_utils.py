@@ -10,6 +10,23 @@ from frame_sorter import logging_utils
 from frame_sorter.web import __main__ as web_main
 
 
+@pytest.mark.parametrize("reload_enabled", [False, True])
+def test_web_entrypoint_ignores_forwarded_headers(
+    monkeypatch: pytest.MonkeyPatch, reload_enabled: bool,
+) -> None:
+    arguments = {}
+    monkeypatch.setenv("WEB_HOST", "127.0.0.1")
+    monkeypatch.setenv("WEB_PORT", "7863")
+    monkeypatch.setenv("WEB_RELOAD", str(int(reload_enabled)))
+    monkeypatch.setattr(web_main, "setup_web_logging", lambda: logging.getLogger(__name__))
+    monkeypatch.setattr(web_main.uvicorn, "run", lambda app, **kwargs: arguments.update(kwargs))
+
+    web_main.main()
+
+    assert arguments["reload"] is reload_enabled
+    assert arguments.get("proxy_headers") is False
+
+
 def test_logging_is_utf8_and_contains_console_and_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

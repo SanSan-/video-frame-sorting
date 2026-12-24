@@ -26,7 +26,9 @@ class AnalysisSettings:
 
     def to_dict(self) -> dict[str, Any]:
         """Возвращает сериализуемое представление настроек."""
-        return asdict(self)
+        data = asdict(self)
+        data["strict_return_lags"] = list(self.strict_return_lags)
+        return data
 
 
 @dataclass(frozen=True)

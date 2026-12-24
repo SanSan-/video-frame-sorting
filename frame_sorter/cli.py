@@ -71,6 +71,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif arguments.command == "preview":
             result = preview_rename(arguments.folder, arguments.csv)
+            logger.info(
+                "Предварительный просмотр завершён: %s. Кадров: %d, переименований: %d.",
+                result.csv_path,
+                result.frame_count,
+                result.rename_count,
+            )
         elif arguments.command == "apply":
             result = apply_rename(
                 arguments.folder,
@@ -79,7 +85,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif arguments.command == "recover":
             journal = recover_transaction(arguments.folder, arguments.journal)
-            print(f"Восстановление завершено: {journal}")
+            message = f"Восстановление завершено: {journal}"
+            logger.info("%s", message)
+            print(message)
             return 0
         else:
             result = rebuild_video(

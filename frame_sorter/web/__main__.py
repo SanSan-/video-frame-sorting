@@ -52,6 +52,7 @@ def _run_web_service() -> None:
             host=host,
             port=port,
             reload=reload_enabled,
+            proxy_headers=False,
         )
     except Exception:
         if not reload_enabled:

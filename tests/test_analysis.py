@@ -9,10 +9,11 @@ import pytest
 import numpy as np
 from PIL import ExifTags, Image
 
+from frame_sorter import analysis
 from frame_sorter.analysis import _adjacent_costs, _find_disruptive_returns
 from frame_sorter.exceptions import ValidationError
 from frame_sorter.models import AnalysisSettings
-from frame_sorter.service import analyze_folder
+from frame_sorter.service import analyze_folder, apply_rename, preview_rename
 
 
 def test_analysis_creates_two_column_csv_and_groups_return(
@@ -114,6 +115,50 @@ def test_analysis_rejects_bypass_ratio_outside_finite_open_interval(
             output_csv=tmp_path / "invalid-ratio.csv",
             settings=settings,
         )
+
+
+@pytest.mark.parametrize("settings", [{"jump_multiplier": 3}, {"strict_return_lags": (6,)}])
+def test_v3_rejects_other_parameters(frame_directory: Path, settings: dict) -> None:
+    with pytest.raises(ValidationError, match="local-return-v3"):
+        analyze_folder(frame_directory, settings=settings)
+    assert not list(frame_directory.glob("frame-sort-plan.*"))
+
+
+def test_csv_symlink_cannot_replace_jpeg(frame_directory: Path) -> None:
+    source = next(frame_directory.glob("*.jpg"))
+    original = source.read_bytes()
+    link = frame_directory / "result.csv"
+    try:
+        link.symlink_to(source)
+    except OSError as exc:
+        pytest.skip(f"Нет разрешения на создание ссылки: {exc}")
+
+    with pytest.raises(ValidationError, match="ссылк"):
+        analyze_folder(frame_directory, output_csv=link)
+
+    assert source.read_bytes() == original
+    assert link.is_symlink()
+    assert not link.with_suffix(".meta.json").exists()
+
+
+def test_overlapping_publications_reject_mixed_pair(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = analysis.atomic_write_text
+
+    def publish_another_order(path: Path, text: str) -> None:
+        write(path, text)
+        monkeypatch.setattr(analysis, "atomic_write_text", write)
+        monkeypatch.setattr(analysis, "_find_disruptive_returns", lambda *a, **kw: [])
+        other = analyze_folder(frame_directory)
+        assert other.csv_path.read_text(encoding="utf-8") != text
+
+    monkeypatch.setattr(analysis, "atomic_write_text", publish_another_order)
+    result = analyze_folder(frame_directory)
+    for operation in (preview_rename, apply_rename):
+        with pytest.raises(ValidationError, match="CSV изменился"):
+            operation(frame_directory, result.csv_path)
+    assert not (frame_directory / ".frame-sort-state").exists()
 
 
 def test_analysis_reports_corrupt_jpeg_as_validation_error(

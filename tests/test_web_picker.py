@@ -45,7 +45,12 @@ def test_video_picker_opens_existing_source(tmp_path: Path, monkeypatch) -> None
         destroy=lambda: destroyed.append(True),
     )
     fake_tk = SimpleNamespace(Tk=lambda: root, TclError=RuntimeError)
-    fake_dialog = SimpleNamespace(askopenfilename=lambda **_kwargs: str(source))
+
+    def askopenfilename(*, title: str, **_options: object) -> str:
+        assert title == "Выберите исходный MP4"
+        return str(source)
+
+    fake_dialog = SimpleNamespace(askopenfilename=askopenfilename)
     fake_tk.filedialog = fake_dialog
     monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
     monkeypatch.setitem(sys.modules, "tkinter.filedialog", fake_dialog)

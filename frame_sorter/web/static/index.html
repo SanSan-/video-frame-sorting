@@ -43,6 +43,7 @@
           <span id="workflowSummary" class="status-summary" aria-live="polite">Каталог не выбран</span>
         </div>
 
+        <output id="workflowWarnings" class="workflow-warnings" aria-label="Предупреждения о каталоге"></output>
         <div id="stageList" class="stage-list">
           <article id="analysisStage" class="stage-card" data-state="idle" data-tone="neutral">
             <span class="stage-number" aria-hidden="true">01</span>
@@ -98,7 +99,7 @@
 
         <div class="video-form">
           <div class="field">
-            <label for="original-video">Исходный MP4 со звуком</label>
+            <label for="original-video">Исходный MP4</label>
             <div class="path-row">
               <input id="original-video" type="text" spellcheck="false" autocomplete="off"
                      placeholder="По умолчанию определяется по каталогу">

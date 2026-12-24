@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {setImmediate} from "node:timers/promises";
+
+const staticDir = new URL("../frame_sorter/web/static/", import.meta.url);
+const html = readFileSync(new URL("index.html", staticDir), "utf8");
+const elements = new Map();
+for (const [, id] of html.matchAll(/\bid="([^"]+)"/gu)) {
+  elements.set(id, Object.assign(new EventTarget(), {value: "", dataset: {}, textContent: ""}));
+}
+globalThis.document = {querySelector: (selector) => elements.get(selector.slice(1))};
+globalThis.window = new EventTarget();
+
+const streams = [];
+globalThis.EventSource = class {
+  constructor(path) {
+    this.path = path;
+    this.closed = false;
+    streams.push(this);
+  }
+
+  close() {
+    this.closed = true;
+  }
+
+  send(id, event) {
+    this.onmessage({lastEventId: String(id), data: JSON.stringify(event)});
+  }
+};
+
+// Повторное подключение запускается самим тестом, без ожидания по часам.
+const timers = new Set();
+globalThis.setTimeout = (callback) => {
+  const timer = () => callback();
+  timers.add(timer);
+  return timer;
+};
+globalThis.clearTimeout = (callback) => timers.delete(callback);
+
+const requests = [];
+let folder = "C:/frames";
+let workflow = {actions: {analyze: true}};
+let job = {active: false};
+globalThis.fetch = async (path) => {
+  requests.push(path);
+  const body = path === "/api/refresh" || path === "/api/pick" ? {folder, workflow} : job;
+  return {ok: true, json: async () => structuredClone(body)};
+};
+
+async function click(id) {
+  const button = elements.get(id);
+  assert.equal(button.disabled, false);
+  button.dispatchEvent(new Event("click"));
+  await setImmediate();
+}
+
+async function warnings() {
+  const first = ["Метаданные из <другого> каталога.", "Проверьте план."];
+  workflow.warnings = first;
+  await click("pick");
+  const messages = elements.get("workflowWarnings");
+  assert.ok(messages, "Нет области предупреждений");
+  assert.ok(!messages.hidden);
+  assert.equal(messages.textContent, first.join("\n"));
+  workflow.warnings = ["Устаревшая версия плана."];
+  await click("refresh");
+  assert.equal(messages.textContent, workflow.warnings[0]);
+  const input = elements.get("folder");
+  input.value = "C:/other";
+  input.dispatchEvent(new Event("input"));
+  assert.equal(messages.textContent, "");
+  await click("pick");
+  assert.equal(messages.textContent, workflow.warnings[0]);
+  folder = "C:/other";
+  workflow.warnings = [];
+  await click("pick");
+  assert.equal(messages.textContent, "");
+}
+
+async function checkStage(count, button, label) {
+  const states = ["analysis", "rename", "rebuild"].map((key, index) => {
+    if (index < count) return [key, {state: "completed"}];
+    return [key, {state: index === count ? "ready" : "blocked"}];
+  });
+  workflow = {stages: Object.fromEntries(states), actions: {[button]: true}};
+  await click("pick");
+  assert.equal(elements.get("workflowSummary").textContent, `Подтверждено этапов: ${count} из 3`);
+  assert.equal(elements.get(button).textContent, label);
+  assert.equal(elements.get(button).disabled, false);
+}
+
+const jobId = "a".repeat(32);
+
+async function reconnect() {
+  const [original] = streams;
+  assert.equal(original.path, `/api/stream/${jobId}?cursor=8`);
+  original.send(9, {type: "log", message: "номер 9"});
+  original.onmessage({lastEventId: "10", data: "{"});
+  original.send(10, {type: "log", job_id: "b".repeat(32), message: "чужая задача"});
+  original.onerror();
+  original.onerror();
+  assert.ok(original.closed);
+  assert.equal(timers.size, 1);
+  const [retry] = timers;
+  timers.delete(retry);
+  job.latest_event_id = 11;
+  await retry();
+  assert.equal(streams.length, 2);
+  const resumed = streams[1];
+  assert.equal(resumed.path, `/api/stream/${jobId}?cursor=9`);
+  original.send(10, {type: "log", message: "запоздалое событие"});
+  original.onerror();
+  resumed.send(9, {type: "log", message: "номер 9"});
+  resumed.send(10, {type: "log", message: "номер 10"});
+  resumed.send(11, {type: "log", message: "номер 11"});
+  const log = elements.get("log").textContent;
+  assert.deepEqual(log.match(/номер \d+/gu), ["номер 9", "номер 10", "номер 11"]);
+  assert.doesNotMatch(log, /запоздалое|чужая задача/u);
+  assert.deepEqual(requests, ["/api/active-job", "/api/refresh"]);
+  assert.equal(timers.size, 0);
+}
+
+async function switchJob() {
+  const [first] = streams;
+  job = {...job, terminal: true, active: false, status: "completed"};
+  first.send(9, {type: "done"});
+  await setImmediate();
+  assert.ok(first.closed);
+  assert.deepEqual(requests.slice(-2), [`/api/job/${jobId}`, "/api/refresh"]);
+  first.onerror();
+  assert.equal(timers.size, 0);
+  job = activeJob("b".repeat(32), 2);
+  await click("analyze");
+  const second = streams[1];
+  assert.equal(second.path, `/api/stream/${job.job_id}?cursor=2`);
+  first.send(10, {type: "done"});
+  first.onerror();
+  second.send(3, {type: "log", message: "Новая задача"});
+  await setImmediate();
+  assert.equal(second.closed, false);
+  assert.match(elements.get("log").textContent, /Новая задача/u);
+  assert.equal(timers.size, 0);
+}
+
+function leavePage() {
+  const [first] = streams;
+  first.send(9, {type: "log", message: "номер 9"});
+  first.onerror();
+  assert.equal(timers.size, 1);
+  window.dispatchEvent(new Event("pagehide"));
+  assert.equal(timers.size, 0);
+  window.dispatchEvent(new Event("pageshow"));
+  assert.equal(streams[1].path, `/api/stream/${jobId}?cursor=9`);
+  window.dispatchEvent(new Event("pagehide"));
+  assert.ok(streams[1].closed);
+  streams[1].onerror();
+  assert.equal(timers.size, 0);
+}
+
+function activeJob(id, cursor) {
+  return {job_id: id, folder, active: true, terminal: false, latest_event_id: cursor};
+}
+
+const scenarios = {
+  warnings,
+  initial: () => checkStage(0, "analyze", "Создать CSV"),
+  analyzed: () => checkStage(1, "rename", "Переименовать"),
+  sorted: () => checkStage(2, "rebuild", "Собрать MP4"),
+  reconnect,
+  switchJob,
+  leavePage,
+};
+
+const scenario = process.argv[2];
+if (["reconnect", "switchJob", "leavePage"].includes(scenario)) job = activeJob(jobId, 8);
+await import(new URL("app.js", staticDir));
+await scenarios[scenario]();

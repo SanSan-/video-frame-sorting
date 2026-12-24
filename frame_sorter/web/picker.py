@@ -84,7 +84,7 @@ def _show_video_dialog(
         options["initialdir"] = str(initial_directory)
     if kind == "source":
         return filedialog.askopenfilename(  # type: ignore[attr-defined]
-            title="Выберите исходный MP4 со звуковой дорожкой",
+            title="Выберите исходный MP4",
             **options,
         )
     return filedialog.asksaveasfilename(  # type: ignore[attr-defined]

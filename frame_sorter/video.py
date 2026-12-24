@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 from dataclasses import asdict, dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from fractions import Fraction
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,12 +34,20 @@ class VideoRebuildError(FrameSorterError):
     """Ошибка запуска FFmpeg либо проверки созданного видео."""
 
 
+class _FailureReason(Enum):
+    """Причина отказа, установленная до сокращения диагностики."""
+
+    READ_ERROR = "ошибка чтения входных данных"
+    UNSUPPORTED_FORMAT = "несовместимость формата с MP4"
+    OTHER = ""
+
+
 class _CommandFailedError(VideoRebuildError):
     """Отказ внешнего процесса с сохранённой ограниченной диагностикой."""
 
-    def __init__(self, message: str, stderr: str) -> None:
+    def __init__(self, message: str, reason: _FailureReason) -> None:
         super().__init__(message)
-        self.stderr = stderr
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -223,6 +234,10 @@ def rebuild_video(
             output_timing=output_timing,
             output_duration=output_duration,
         )
+        if audio_timestamp_repair is not None:
+            _verify_repaired_aac(
+                temporary_output, ffprobe, audio_timestamp_repair, len(source_probe.audio_frames),
+            )
         _publish_video(temporary_output, output)
         temporary_output = None
     finally:
@@ -319,6 +334,17 @@ def _resolve_tool(name: str) -> str:
     return executable
 
 
+def _probe_json(command: list[str]) -> dict[str, Any]:
+    completed = _run_command(command, timeout=FFPROBE_TIMEOUT_SECONDS, operation="ffprobe")
+    try:
+        payload = json.loads(completed.stdout)
+    except (TypeError, ValueError) as exc:
+        raise VideoRebuildError("ffprobe вернул некорректный JSON.") from exc
+    if not isinstance(payload, dict):
+        raise VideoRebuildError("ffprobe вернул JSON неподдерживаемого вида.")
+    return payload
+
+
 def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _MediaProbe:
     command = [
         ffprobe,
@@ -339,13 +365,7 @@ def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _Med
         "-show_format",
         os.fspath(path),
     ]
-    completed = _run_command(command, timeout=FFPROBE_TIMEOUT_SECONDS, operation="ffprobe")
-    try:
-        payload = json.loads(completed.stdout)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise VideoRebuildError("ffprobe вернул некорректный JSON.") from exc
-    if not isinstance(payload, dict):
-        raise VideoRebuildError("ffprobe вернул JSON неподдерживаемого вида.")
+    payload = _probe_json(command)
     streams = payload.get("streams")
     frames = payload.get("frames")
     if not isinstance(streams, list) or not isinstance(frames, list):
@@ -439,7 +459,7 @@ def _select_audio_stream(
             try:
                 _run_command(command, timeout=FFPROBE_TIMEOUT_SECONDS, operation="ffmpeg")
             except _CommandFailedError as exc:
-                if not _unsupported_audio_format(exc.stderr):
+                if exc.reason is not _FailureReason.UNSUPPORTED_FORMAT:
                     raise
                 rejection = str(exc)
             else:
@@ -450,16 +470,26 @@ def _select_audio_stream(
     )
 
 
-def _unsupported_audio_format(stderr: str) -> bool:
-    """Отделяет явный отказ MP4 от ошибок данных, запуска и файловой системы."""
-    return any(
-        marker in stderr
-        for marker in (
-            "codec not currently supported in container",
-            "is not standard, to mux anyway set strict",
-            "in MP4 support is experimental",
-        )
-    )
+_READ_ERROR = re.compile(
+    r"invalid data found when processing input|error opening input|input/output error|i/o error|"
+    r"error (?:while |during )?(?:reading|demuxing|decoding)|read error|failed to read|"
+    r"corrupt input packet|packet corrupt|partial file|moov atom not found",
+    re.IGNORECASE | re.ASCII,
+)
+_UNSUPPORTED_FORMAT = re.compile(
+    r"codec not currently supported in container|is not standard, to mux anyway set strict|"
+    r"in MP4 support is experimental",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _failure_reason(stderr: str) -> _FailureReason:
+    """Сбой чтения важнее несовместимости независимо от порядка сообщений."""
+    if _READ_ERROR.search(stderr):
+        return _FailureReason.READ_ERROR
+    if _UNSUPPORTED_FORMAT.search(stderr):
+        return _FailureReason.UNSUPPORTED_FORMAT
+    return _FailureReason.OTHER
 
 
 def _selected_output_duration(
@@ -578,7 +608,7 @@ def _frame_timing(
                 f"Метки времени видеокадров не возрастают на позиции {index + 1}."
             )
         durations.append(duration)
-    durations.append(_last_frame_duration(probe, normalized, durations))
+    durations.append(_last_frame_duration(probe, normalized, durations, output=output))
     return _FrameTiming(normalized_pts=normalized, durations=tuple(durations))
 
 
@@ -596,23 +626,26 @@ def _last_frame_duration(
     probe: _MediaProbe,
     normalized: tuple[Decimal, ...],
     previous_durations: list[Decimal],
+    *,
+    output: bool,
 ) -> Decimal:
     last_frame = probe.video_frames[-1]
     for key in ("duration_time", "pkt_duration_time"):
-        duration = _positive_decimal(last_frame.get(key))
-        if duration is not None:
+        duration = _finite_decimal(last_frame.get(key))
+        if duration is not None and (output or duration > 0):
             return duration
-    stream_duration = _positive_decimal(probe.video_stream.get("duration"))
+    stream_duration = _finite_decimal(probe.video_stream.get("duration"))
     if stream_duration is not None:
         remainder = stream_duration - normalized[-1]
-        if remainder > 0:
+        if output or remainder > 0:
             return remainder
+    if output:
+        raise VideoRebuildError("Не удалось подтвердить длительность последнего кадра результата.")
     if previous_durations:
         return previous_durations[-1]
-    for key in ("avg_frame_rate", "r_frame_rate"):
-        rate = _fraction_decimal(probe.video_stream.get(key))
-        if rate is not None and rate > 0:
-            return Decimal(1) / rate
+    rate = _fraction_decimal(probe.video_stream.get("avg_frame_rate"))
+    if rate is not None and rate > 0:
+        return Decimal(1) / rate
     raise VideoRebuildError("Не удалось определить длительность единственного видеокадра.")
 
 
@@ -623,25 +656,22 @@ def _write_concat_manifest(
 ) -> Path:
     if len(frames) != len(durations):
         raise VideoRebuildError("Число кадров и длительностей ffconcat не совпадает.")
-    descriptor, name = tempfile.mkstemp(
-        prefix=".frame-sort-",
-        suffix=".ffconcat",
-        dir=directory,
-    )
-    path = Path(name)
-    lines = ["ffconcat version 1.0"]
-    for frame, duration in zip(frames, durations, strict=True):
-        lines.append(_concat_file_line(frame))
-        lines.append(f"option framerate {_MANIFEST_FRAME_RATE}")
-        lines.append(f"duration {_decimal_text(duration)}")
-    # Повтор последнего файла даёт concat-демультиплексору конечную метку длительности.
-    # trim исключает служебный повтор, а video setts ниже возвращает последнему реальному
-    # пакету исходную длительность: MP4 иначе сокращает её до одного тика 1/90000.
-    lines.append(_concat_file_line(frames[-1]))
-    lines.append(f"option framerate {_MANIFEST_FRAME_RATE}")
+    path = None
+    option = f"option framerate {_MANIFEST_FRAME_RATE}\n"
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write("\n".join(lines) + "\n")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", delete=False,
+            prefix=".frame-sort-", suffix=".ffconcat", dir=directory,
+        ) as stream:
+            path = Path(stream.name)
+            stream.write("ffconcat version 1.0\n")
+            for frame, duration in zip(frames, durations, strict=True):
+                stream.write(_concat_file_line(frame) + "\n")
+                stream.write(option)
+                stream.write(f"duration {_decimal_text(duration)}\n")
+            # Повтор задаёт конечную метку. trim удаляет его, setts задаёт длительность пакета.
+            stream.write(_concat_file_line(frames[-1]) + "\n")
+            stream.write(option)
             stream.flush()
             os.fsync(stream.fileno())
     except BaseException:
@@ -803,7 +833,8 @@ def _run_command(
         raise VideoRebuildError(f"Не удалось запустить {operation}.") from exc
     elapsed = time.monotonic() - started_at
     if completed.returncode != 0:
-        detail = _stderr_tail(completed.stderr)
+        reason = _failure_reason(completed.stderr or "")
+        detail = ": ".join(filter(None, (reason.value, _stderr_tail(completed.stderr))))
         logger.error(
             "%s завершился с кодом %s за %.3f с: %s",
             operation,
@@ -813,7 +844,7 @@ def _run_command(
         )
         suffix = f": {detail}" if detail else "."
         raise _CommandFailedError(
-            f"{operation} завершился с кодом {completed.returncode}{suffix}", detail
+            f"{operation} завершился с кодом {completed.returncode}{suffix}", reason
         )
     logger.info("%s завершён успешно за %.3f с.", operation, elapsed)
     return completed
@@ -852,7 +883,7 @@ def _verify_rebuilt_video(
 
 def _verify_duration(label: str, actual: Decimal, expected: Decimal, tolerance: Decimal) -> None:
     delta = abs(actual - expected)
-    if delta > tolerance:
+    if actual <= 0 or delta > tolerance:
         raise VideoRebuildError(
             f"Проверка итогового видео не пройдена: длительность {label} отличается "
             f"от ожидаемой: получено {_decimal_text(actual)} с, ожидалось "
@@ -892,6 +923,63 @@ def _verify_audio_preserved(
             raise VideoRebuildError(
                 "Проверка итогового видео не пройдена: число аудиосэмплов отличается "
                 f"от исходного ({output_samples} вместо {source_samples})."
+            )
+
+
+def _aac_time_base(streams: Any) -> Fraction:
+    match streams:
+        case [{"time_base": str(value)}]:
+            numerator, _, denominator = value.partition("/")
+            left = _optional_integer(numerator)
+            right = _optional_integer(denominator)
+            if left is not None and right is not None and min(left, right) > 0:
+                return Fraction(left, right)
+    raise VideoRebuildError("ffprobe не вернул корректную временную базу исправленного аудиопотока AAC.")
+
+
+def _aac_packet_ticks(packet: Any, field: str, index: int) -> int:
+    value = packet.get(field) if isinstance(packet, dict) else None
+    if not isinstance(value, int) or isinstance(value, bool):
+        label = "длительность" if field == "duration" else field.upper()
+        raise VideoRebuildError(f"Неизвестна или некорректна {label} пакета AAC {index}.")
+    return value
+
+
+def _verify_repaired_aac(
+    path: Path, ffprobe: str, repair: _AudioTimestampRepair, expected_count: int,
+) -> None:
+    """Сверяет все метки и интервалы пакетов AAC со шкалой сэмплов от нуля."""
+    payload = _probe_json([
+        ffprobe, "-v", "error", "-print_format", "json", "-select_streams", "a:0",
+        "-show_packets", "-show_entries", "packet=pts,dts,duration:stream=time_base",
+        os.fspath(path),
+    ])
+    packets = payload.get("packets")
+    if not isinstance(packets, list):
+        raise VideoRebuildError("ffprobe не вернул список пакетов исправленной дорожки AAC.")
+    if len(packets) != expected_count:
+        raise VideoRebuildError(
+            "Число пакетов AAC после исправления отличается от ожидаемого "
+            f"({len(packets)} вместо {expected_count})."
+        )
+    time_base = _aac_time_base(payload.get("streams"))
+    step = Fraction(repair.samples_per_packet, repair.sample_rate) / time_base
+    for index, packet in enumerate(packets):
+        expected_numerator = index * step.numerator
+        for field in ("pts", "dts"):
+            timestamp = _aac_packet_ticks(packet, field, index)
+            if timestamp * step.denominator != expected_numerator:
+                raise VideoRebuildError(
+                    f"Неверная метка {field.upper()} пакета AAC {index}: "
+                    f"получено {timestamp}, ожидалось {index * step} в единицах {time_base} с."
+                )
+        duration = _aac_packet_ticks(packet, "duration", index)
+        if duration * step.denominator != step.numerator:
+            _verify_duration(
+                f"пакета AAC {index}",
+                Decimal(duration * time_base.numerator) / time_base.denominator,
+                Decimal(repair.samples_per_packet) / repair.sample_rate,
+                Decimal(0),
             )
 
 

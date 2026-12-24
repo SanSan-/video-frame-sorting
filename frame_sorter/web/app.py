@@ -24,14 +24,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from frame_sorter import __version__
+from frame_sorter.io_utils import PlanExpectation
 from frame_sorter.logging_utils import WEB_RUNTIME_LOGGING_ENV, setup_web_logging
-from frame_sorter.web.job_store import SQLiteJobStore
+from frame_sorter.web.job_store import DEFAULT_MAX_LOG_LINES, JobLog, SQLiteJobStore
 from frame_sorter.web.picker import PickerError, pick_directory, pick_video as pick_video_path
 from frame_sorter.web.workflow import (
     WorkflowArtifactError,
     inspect_folder_artifacts,
-    require_rebuild_cache,
-    require_undo_cache,
+    select_undo_plan,
     resolve_cached_plan_for_rename,
 )
 
@@ -42,7 +42,7 @@ DEFAULT_JOB_DB = PROJECT_ROOT / "resources" / "state" / "jobs.sqlite3"
 SERVICE_MODULE = "frame_sorter.service"
 TERMINAL_STATUSES = frozenset({"completed", "failed", "interrupted"})
 MAX_JOBS = 16
-LOG_HISTORY_LIMIT = 250
+LOG_HISTORY_LIMIT = DEFAULT_MAX_LOG_LINES
 EVENT_HISTORY_LIMIT = 2_000
 DIAGNOSTIC_HISTORY_LIMIT = 50
 SSE_KEEP_ALIVE_SECONDS = 1.0
@@ -106,14 +106,16 @@ class ServiceAdapter:
         )
 
     @staticmethod
-    def preview_rename(folder: Path, csv_path: Path) -> Any:
+    def preview_rename(folder: Path, csv_path: Path, *, expected: PlanExpectation) -> Any:
         service = importlib.import_module(SERVICE_MODULE)
-        return service.preview_rename(folder, csv_path)
+        return service.preview_rename(folder, csv_path, expected=expected)
 
     @staticmethod
-    def apply_rename(folder: Path, csv_path: Path, *, emit_event: Any) -> Any:
+    def apply_rename(
+        folder: Path, csv_path: Path, *, emit_event: Any, expected: PlanExpectation
+    ) -> Any:
         service = importlib.import_module(SERVICE_MODULE)
-        return service.apply_rename(folder, csv_path, emit_event=emit_event)
+        return service.apply_rename(folder, csv_path, emit_event=emit_event, expected=expected)
 
     @staticmethod
     def rebuild_video(
@@ -302,10 +304,10 @@ def undo(payload: UndoRequest) -> dict[str, Any]:
         raise HTTPException(400, "Для отмены переименования требуется явное подтверждение.")
     folder = _folder_from(payload)
     try:
-        undo_csv = require_undo_cache(folder)
+        undo_csv, expected = select_undo_plan(folder)
     except WorkflowArtifactError as exc:
         raise HTTPException(409, str(exc)) from exc
-    return _start_job("undo", folder, _run_undo, undo_csv)
+    return _start_job("undo", folder, _run_undo, undo_csv, expected)
 
 
 @app.post(
@@ -318,7 +320,7 @@ def rebuild(payload: RebuildRequest) -> dict[str, Any]:
         raise HTTPException(400, "Для сборки MP4 требуется явное подтверждение.")
     folder = _folder_from(payload)
     try:
-        undo_csv = require_rebuild_cache(folder)
+        undo_csv, expected = select_undo_plan(folder)
     except WorkflowArtifactError as exc:
         raise HTTPException(409, str(exc)) from exc
     original_video = _optional_source_video(payload.original_video)
@@ -330,6 +332,7 @@ def rebuild(payload: RebuildRequest) -> dict[str, Any]:
         folder,
         _run_rebuild,
         undo_csv,
+        expected,
         original_video,
         output_video,
     )
@@ -396,13 +399,12 @@ def _start_job(
     kind: str,
     folder: Path,
     target: Any,
-    *arguments: Path | None,
+    *arguments: Path | PlanExpectation | None,
 ) -> dict[str, Any]:
     global _active_job_id, _last_job_id
     with _state_lock:
         if _active_job_id is not None:
             raise HTTPException(409, "Другая задача уже выполняется.")
-        _prune_jobs_locked()
         job_id = uuid.uuid4().hex
         now = time.time()
         task = {
@@ -414,7 +416,7 @@ def _start_job(
             "terminal": False,
             "progress": 0,
             "message": "Задача поставлена в очередь.",
-            "logs": deque(maxlen=LOG_HISTORY_LIMIT),
+            "logs": JobLog(),
             "events": deque(maxlen=EVENT_HISTORY_LIMIT),
             "diagnostics": [],
             "latest_event_id": 0,
@@ -427,41 +429,30 @@ def _start_job(
             "completed_at": None,
         }
         task["logs"].append(task["message"])
-        _jobs[job_id] = task
-        _job_conditions[job_id] = threading.Condition(_state_lock)
-        _active_job_id = job_id
-        _last_job_id = job_id
-        try:
-            _record_events_locked(
-                task,
-                [
-                    _job_event(task),
-                    {"type": "log", "message": task["message"]},
-                ],
-                strict=True,
-            )
-        except Exception:
-            _active_job_id = None
-            _jobs.pop(job_id, None)
-            _job_conditions.pop(job_id, None)
-            raise
         worker = threading.Thread(
             target=target,
             args=(job_id, folder, *arguments),
             name=f"frame-sorter-{kind}-{job_id[:8]}",
             daemon=False,
         )
-        _workers[job_id] = worker
+        _record_events_locked(
+            task,
+            [_job_event(task), {"type": "log", "message": task["message"]}],
+            strict=True,
+        )
         try:
             worker.start()
         except Exception:
-            _active_job_id = None
-            _workers.pop(job_id, None)
-            _jobs.pop(job_id, None)
-            _job_conditions.pop(job_id, None)
             if _job_store is not None:
                 _job_store.delete(job_id)
             raise
+        # Поток обновляет задачу под той же блокировкой и увидит её после регистрации.
+        _prune_jobs_locked()
+        _jobs[job_id] = task
+        _job_conditions[job_id] = threading.Condition(_state_lock)
+        _workers[job_id] = worker
+        _active_job_id = job_id
+        _last_job_id = job_id
         logger.info("Задача %s поставлена в очередь: операция=%s.", job_id, kind)
         return _job_snapshot(task)
 
@@ -485,11 +476,13 @@ def _run_rename(job_id: str, folder: Path, csv_path: Path | None) -> None:
         if csv_path is None:
             raise ValueError("Не указан CSV сортировки.")
         _update_job(job_id, status="running", progress=1, message="План повторно проверяется.")
-        preview = service_api.preview_rename(folder, csv_path)
+        expected = PlanExpectation("sort")
+        preview = service_api.preview_rename(folder, csv_path, expected=expected)
         _append_log(job_id, f"Проверено переименований: {_result_dict(preview).get('rename_count', 0)}.")
         result = service_api.apply_rename(
             folder,
             csv_path,
+            expected=expected,
             emit_event=lambda event: _apply_event(job_id, event),
         )
         _finish_job(job_id, _result_dict(result), "Переименование завершено.")
@@ -497,7 +490,9 @@ def _run_rename(job_id: str, folder: Path, csv_path: Path | None) -> None:
         _fail_job(job_id, exc)
 
 
-def _run_undo(job_id: str, folder: Path, undo_csv: Path | None) -> None:
+def _run_undo(
+    job_id: str, folder: Path, undo_csv: Path | None, expected: PlanExpectation
+) -> None:
     try:
         if undo_csv is None:
             raise ValueError("Не указан обратный CSV.")
@@ -507,7 +502,7 @@ def _run_undo(job_id: str, folder: Path, undo_csv: Path | None) -> None:
             progress=1,
             message="Обратный CSV повторно проверяется.",
         )
-        preview = service_api.preview_rename(folder, undo_csv)
+        preview = service_api.preview_rename(folder, undo_csv, expected=expected)
         _append_log(
             job_id,
             "Проверено восстановлений имён: "
@@ -516,6 +511,7 @@ def _run_undo(job_id: str, folder: Path, undo_csv: Path | None) -> None:
         result = service_api.apply_rename(
             folder,
             undo_csv,
+            expected=expected,
             emit_event=lambda event: _apply_event(job_id, event),
         )
         payload = _result_dict(result)
@@ -531,6 +527,7 @@ def _run_rebuild(
     job_id: str,
     folder: Path,
     undo_csv: Path | None,
+    expected: PlanExpectation,
     original_video: Path | None,
     output_video: Path | None,
 ) -> None:
@@ -545,7 +542,7 @@ def _run_rebuild(
             progress=1,
             message="Артефакты переименования проверяются.",
         )
-        preview = service_api.preview_rename(folder, undo_csv)
+        preview = service_api.preview_rename(folder, undo_csv, expected=expected)
         _append_log(
             job_id,
             "Подтверждено отсортированных кадров: "
@@ -688,7 +685,7 @@ def _update_job(job_id: str, **changes: Any) -> None:
             task["diagnostics"].append(dict(diagnostic))
             del task["diagnostics"][:-DIAGNOSTIC_HISTORY_LIMIT]
         events: list[dict[str, Any]] = []
-        if message and (not task["logs"] or task["logs"][-1] != message):
+        if message and task["logs"].last_message != message:
             task["logs"].append(str(message))
             events.append({"type": "log", "message": str(message)})
             logger.info("Задача %s: %s", job_id, message)
@@ -812,9 +809,7 @@ def _get_job_locked(job_id: str) -> dict[str, Any]:
 def _hydrate_job_locked(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     task = dict(snapshot)
     stored_events = task.pop("events", [])
-    task["logs"] = deque(
-        (str(line) for line in task.get("logs", [])), maxlen=LOG_HISTORY_LIMIT
-    )
+    task["logs"] = JobLog(task.get("logs", []))
     task["events"] = deque(
         (
             (int(entry["id"]), dict(entry["event"]))

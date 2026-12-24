@@ -4,6 +4,7 @@ import json
 import os
 import threading
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -39,23 +40,13 @@ class FakeService:
         )
         return {"folder": str(folder), "csv_path": str(csv_path), "frame_count": 4}
 
-    def preview_rename(self, folder, csv_path):
+    def preview_rename(self, folder, csv_path, *, expected):
         return {"folder": str(folder), "csv_path": str(csv_path), "rename_count": 2}
 
-    def apply_rename(self, folder, csv_path, *, emit_event):
+    def apply_rename(self, folder, csv_path, *, emit_event, expected):
         emit_event({"progress": 60, "message": "Файлы переименовываются."})
         self.renamed = True
         undo_csv = folder / "frame-sort-undo-test.csv"
-        undo_csv.write_text(
-            "position,source_filename\n",
-            encoding="utf-8",
-            newline="",
-        )
-        undo_csv.with_suffix(".meta.json").write_text(
-            "{}\n",
-            encoding="utf-8",
-            newline="",
-        )
         _write_sort_journal(folder, undo_csv, "test", source_csv=csv_path)
         return {
             "folder": str(folder),
@@ -100,6 +91,12 @@ def _write_sort_journal(
     *,
     source_csv: Path | None = None,
 ) -> Path:
+    from frame_sorter.models import FrameSequence
+    from frame_sorter.renamer import _write_undo_plan
+
+    sequence = FrameSequence(folder, (), (), "test")
+    path, plan_id = _write_undo_plan(sequence, [], [], transaction_id=transaction_id, folder=folder)
+    assert path == undo_csv
     state_dir = folder / ".frame-sort-state"
     state_dir.mkdir(exist_ok=True)
     journal = state_dir / f"transaction-{transaction_id}.json"
@@ -107,6 +104,9 @@ def _write_sort_journal(
         json.dumps(
             {
                 "transaction_id": transaction_id,
+                "entries": [],
+                "kind": "sort",
+                "undo_plan_id": plan_id,
                 "status": "completed",
                 "folder": str(folder.resolve()),
                 "csv_path": str(source_csv or folder / "frame-sort-plan.csv"),
@@ -156,6 +156,48 @@ def test_only_one_background_job_is_active(tmp_path: Path, monkeypatch) -> None:
     finally:
         service.release.set()
     assert _wait(client, first.json()["job_id"])["status"] == "completed"
+
+
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("failure", ["save", "start"])
+def test_start_failure_preserves_last_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous: bool, failure: str,
+) -> None:
+    monkeypatch.setattr(web_app, "service_api", FakeService())
+    monkeypatch.setenv(web_app.WEB_RUNTIME_LOGGING_ENV, "1")
+    monkeypatch.setenv("WEB_JOB_DB", str(tmp_path / "jobs.sqlite3"))
+    monkeypatch.setattr(web_app, "setup_web_logging", lambda: None)
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("отказ запуска")
+
+    def run_analysis(client: TestClient) -> None:
+        response = client.post("/api/analyze", headers=ORIGIN, json={"folder": str(tmp_path)})
+        assert response.status_code == 202
+        assert _wait(client, response.json()["job_id"])["status"] == "completed"
+
+    with TestClient(web_app.app) as client:
+        if previous:
+            run_analysis(client)
+        store = web_app._job_store
+        assert store is not None
+        saved = store.list()
+        assert len(saved) == int(previous)
+        last = client.get("/api/active-job").json()
+        with monkeypatch.context() as fault:
+            fault.setattr(store if failure == "save" else threading.Thread, failure, refuse)
+            with pytest.raises(RuntimeError, match="отказ запуска"):
+                web_app._start_job("analysis", tmp_path, web_app._run_analysis, None)
+
+        for route in ("/api/active", "/api/active-job"):
+            response = client.get(route)
+            assert response.status_code == 200
+            assert response.json() == last
+        assert store.list() == saved
+        assert all(not job["active"] for job in client.get("/api/jobs").json()["jobs"])
+        assert set(web_app._job_conditions) == set(web_app._jobs) == {job["job_id"] for job in saved}
+        assert not web_app._workers
+        run_analysis(client)
 
 
 @pytest.mark.parametrize("version", ["local-return-v1", "local-return-v2"])
@@ -236,6 +278,123 @@ def test_direct_rename_rejects_restored_plan_after_undo(
     }
     assert not list(frame_directory.glob(".frame-sort-*.tmp"))
     assert web_app.inspect_folder_artifacts(frame_directory)["actions"]["rename"] is False
+
+
+def _web_action(folder: Path, action: str) -> str:
+    client = TestClient(web_app.app)
+    started = client.post(
+        f"/api/{action}", headers=ORIGIN, json={"folder": str(folder), "confirm": True}
+    )
+    if started.status_code == 409:
+        return "rejected"
+    assert started.status_code == 202
+    return _wait(client, started.json()["job_id"])["status"]
+
+
+def _copy_plan(source: Path, target: Path) -> None:
+    copyfile(source, target)
+    copyfile(source.with_suffix(".meta.json"), target.with_suffix(".meta.json"))
+
+
+def _transaction_files(folder: Path) -> dict[Path, bytes]:
+    return {
+        path: path.read_bytes()
+        for path in folder.rglob("*")
+        if path.is_file() and path.name != ".frame-sort.lock"
+    }
+
+
+def test_web_operation_rejects_undo_instead_of_sort(frame_directory: Path) -> None:
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    plan = analyze_folder(frame_directory)
+    sorted_frames = apply_rename(frame_directory, plan.csv_path)
+    restored = apply_rename(frame_directory, sorted_frames.undo_csv_path)
+    _copy_plan(restored.undo_csv_path, plan.csv_path)
+    before = _transaction_files(frame_directory)
+    assert _web_action(frame_directory, "rename") == "failed"
+    assert _transaction_files(frame_directory) == before
+    assert web_app.inspect_folder_artifacts(frame_directory)["actions"]["analyze"]
+
+
+@pytest.mark.parametrize("replacement", ["pair", "targets", "legacy"])
+def test_web_operation_undo_requires_selected_sort(
+    frame_directory: Path, replacement: str
+) -> None:
+    from frame_sorter.io_utils import atomic_write_json
+    from frame_sorter.service import analyze_folder, apply_rename
+    from tests.conftest import content_hashes
+
+    folder = frame_directory
+    for index, frame in enumerate(sorted(folder.glob("*.jpg"))):
+        frame.rename(folder / f"A {3 * index + 1}.jpg")
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    first_snapshot = content_hashes(folder)
+    apply_rename(folder, first.undo_csv_path)
+    for frame in list(folder.glob("A *.jpg")):
+        frame.rename(folder / frame.name.replace("A", "B"))
+    original = content_hashes(folder)
+    second = apply_rename(folder, analyze_folder(folder).csv_path)
+    assert content_hashes(folder) == first_snapshot
+    if replacement == "legacy":
+        journal = json.loads(second.journal_path.read_text(encoding="utf-8"))
+        for key in ("kind", "entry_count", "undo_plan_id"):
+            journal.pop(key, None)
+        atomic_write_json(second.journal_path, journal)
+    undo_csv = second.undo_csv_path
+    undo_meta = undo_csv.with_suffix(".meta.json")
+    valid = {path: path.read_bytes() for path in (undo_csv, undo_meta)}
+    metadata = json.loads(valid[undo_meta])
+    assert "base_transaction_id" not in metadata
+    if replacement == "targets":
+        metadata["target_names"] = [name.replace("B", "A") for name in metadata["target_names"]]
+        atomic_write_json(undo_meta, metadata)
+    else:
+        _copy_plan(first.undo_csv_path, undo_csv)
+    before = _transaction_files(folder)
+    assert _web_action(folder, "undo") in {"failed", "rejected"}
+    assert _transaction_files(folder) == before
+    actions = web_app.inspect_folder_artifacts(folder)["actions"]
+    assert not actions["undo"] and not actions["rebuild"]
+    assert _web_action(folder, "rebuild") == "rejected"
+    for path, data in valid.items():
+        path.write_bytes(data)
+    assert _web_action(folder, "undo") == "completed"
+    assert content_hashes(folder) == original
+
+
+@pytest.mark.parametrize("replacement", ["sort", "sort_after_preview", "generation"])
+def test_web_operation_rechecks_undo_under_lock(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    from frame_sorter.service import analyze_folder, apply_rename
+    from tests.conftest import content_hashes
+
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    snapshot = content_hashes(folder)
+    expected = {}
+    preview = web_app.service_api.preview_rename
+
+    def replace_after_preview(*args, **kwargs):
+        result = preview(*args, **kwargs)
+        if replacement == "generation":
+            apply_rename(folder, first.undo_csv_path)
+            apply_rename(folder, analyze_folder(folder).csv_path)
+        else:
+            analyze_folder(folder, output_csv=first.undo_csv_path)
+        assert content_hashes(folder) == snapshot
+        expected.update(_transaction_files(folder))
+        return result
+
+    if replacement == "sort":
+        analyze_folder(folder, output_csv=first.undo_csv_path)
+        expected.update(_transaction_files(folder))
+    else:
+        monkeypatch.setattr(web_app.service_api, "preview_rename", replace_after_preview)
+    status = _web_action(folder, "undo")
+    assert status in {"failed", "rejected"}
+    assert _transaction_files(folder) == expected
 
 
 def test_direct_rename_accepts_new_analysis_after_undo(frame_directory: Path) -> None:
@@ -363,16 +522,6 @@ def test_refresh_restores_rebuild_from_existing_undo_pair(
     monkeypatch,
 ) -> None:
     undo_csv = tmp_path / "frame-sort-undo-existing.csv"
-    undo_csv.write_text(
-        "position,source_filename\n",
-        encoding="utf-8",
-        newline="",
-    )
-    undo_csv.with_suffix(".meta.json").write_text(
-        "{}\n",
-        encoding="utf-8",
-        newline="",
-    )
     _write_sort_journal(tmp_path, undo_csv, "existing")
 
     response = TestClient(web_app.app).post(
@@ -399,16 +548,6 @@ def test_rebuild_uses_disk_artifact_without_previous_web_job(
     service = FakeService()
     monkeypatch.setattr(web_app, "service_api", service)
     undo_csv = tmp_path / "frame-sort-undo-existing.csv"
-    undo_csv.write_text(
-        "position,source_filename\n",
-        encoding="utf-8",
-        newline="",
-    )
-    undo_csv.with_suffix(".meta.json").write_text(
-        "{}\n",
-        encoding="utf-8",
-        newline="",
-    )
     _write_sort_journal(tmp_path, undo_csv, "existing")
 
     started = TestClient(web_app.app).post(
@@ -515,9 +654,11 @@ def test_index_has_required_short_buttons() -> None:
     assert "Создать CSV" in response.text
     assert "Переименовать" in response.text
     assert "Вернуть имена" in response.text
+    assert '<output id="workflowWarnings"' in response.text
     assert 'id="undo"' in response.text
     assert 'aria-describedby="renameDetail" hidden disabled' in response.text
     assert "Собрать MP4" in response.text
+    assert '<label for="original-video">Исходный MP4</label>' in response.text
     assert 'id="original-video"' in response.text
     assert 'id="output-video"' in response.text
     assert '<script src="/static/app.js" type="module"></script>' in response.text

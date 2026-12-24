@@ -45,12 +45,8 @@ $plan = Join-Path $frames "frame-sort-plan.csv"
 ```
 
 Команды `python -m frame_sorter` записывают этапы и ошибки в `logs/video-frame-sorting.log` в UTF-8.
+При успешном просмотре и восстановлении команды `preview` и `recover` записывают результат операции в этот журнал.
 Ошибки ввода и предметной области завершают команду с кодом 1 без трассировки, KeyboardInterrupt — с кодом 130.
-
-**Открытые расхождения.** Успешные `preview` и `recover` оставляют журнал команд без записей об операции.
-При повреждении журнала транзакции команда `recover` может вывести трассировку. Так происходит при автоматическом
-выборе журнала со значением `status` в виде списка или при восстановлении временного файла без поля `sha256`
-в соответствующей записи.
 
 ### Применение и отмена
 
@@ -111,7 +107,8 @@ node --check frame_sorter\web\static\app.js
 openspec validate --all --strict --no-interactive
 ```
 
-Общий pytest включает `test_real_ffmpeg_rebuilds_small_video` и `test_real_ffmpeg_selects_later_aac_from_mov_named_mp4`.
+Общий pytest включает `test_real_ffmpeg_rebuilds_small_video`, `test_real_ffmpeg_selects_later_aac_from_mov_named_mp4`
+и `test_real_ffmpeg_repairs_aac_without_reencoding`.
 Эти проверки обрабатывают синтетическое видео в `tmp_path` и пропускаются при отсутствии FFmpeg или ffprobe.
 Если разрешена пользовательская приёмка медиа, она включает анализ реального каталога без изменения JPEG.
 Проверки с переименованием и сквозная пересборка используют

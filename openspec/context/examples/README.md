@@ -29,7 +29,12 @@
 4. **Потеря аудиокадров или длительности последнего кадра.**
    В [test_video.py](../../../tests/test_video.py) тесты `test_output_verification_rejects_lost_audio_frames`
    и `test_output_verification_rejects_collapsed_last_frame_duration` отклоняют соответствующие нарушения.
-   Контракты: [VID-003/006](../../specs/video-rebuild/spec.md).
+   В `test_single_frame_requires_measured_duration` одной номинальной частоты 90 000 Гц недостаточно для
+   единственного кадра. В `test_missing_or_zero_last_interval_blocks_publication` при метках 0 и 40 мс выход
+   с концом на 40 мс или с неизвестным концом отклоняется. В `test_final_interval_from_video_stream_end`
+   последний интервал равен 0,48 − 0,36 = 0,12 с, то есть 10 800 единиц шкалы 90 000 Гц.
+   В `test_manifest_cleanup_on_inaccessible_frame` при потере доступа к JPEG удаляется незаконченный список
+   кадров. Контракты [VID-001/003/006/007](../../specs/video-rebuild/spec.md).
 
 ## Сквозной пример и повтор операции
 
@@ -72,8 +77,16 @@
    и ffprobe; их отсутствие означает `SKIPPED`, а не подтверждённую пересборку.
    `test_inconsistent_aac_timestamps_trigger_sample_preserving_normalization` отдельно проверяет нормализацию
    выбранной AAC-дорожки с индексом 3 при неподдерживаемой первой.
+   В `test_longer_video_cannot_hide_unrepaired_aac_end` при длительности видеоряда 1 с исправленная дорожка
+   должна заканчиваться через 3072 / 16 000 = 0,192 с. Конец на 0,893813 с исключает публикацию.
+   `test_real_ffmpeg_repairs_aac_without_reencoding` сверяет временные метки и данные пакетов AAC после
+   нормализации с настоящими FFmpeg и ffprobe.
+   В `test_audio_selection_preserves_first_compatible_stream_or_rejects_all` указание на несовместимость
+   сохраняет силу, даже если за ним идут ещё 8200 символов. В `test_failed_command_keeps_bounded_stderr_tail`
+   пользователю видны многоточие и последние 8192 символа длинного сообщения.
    В `test_audio_probe_failure_does_not_skip_to_another_track` ошибка запуска, ошибка чтения или истечение
-   времени ожидания останавливает выбор после одной попытки. В `test_selected_audio_duration_excludes_discarded_track`
+   времени ожидания останавливает выбор после одной попытки. Ошибка чтения имеет приоритет даже при сообщении
+   о несовместимости. В `test_selected_audio_duration_excludes_discarded_track`
    отсчёт в контейнере начинается на отметке 10 с, видеоряд длится 2 с, выбранная дорожка начинается на отметке
    11 с и длится 3 с. Ожидаемая длительность равна `max(2, 11 + 3 − 10) = 4` с. Длительность контейнера 60 с
    с учётом отброшенной дорожки на расчёт не влияет. Контракты:

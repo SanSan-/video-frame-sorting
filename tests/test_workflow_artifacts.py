@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 
@@ -326,6 +327,87 @@ def test_authoritative_sort_does_not_fall_back_to_orphan_undo(tmp_path: Path) ->
     assert require_undo_cache(folder) == authoritative
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("external", [False, True])
+def test_workflow_cli_uses_transaction_kind(
+    frame_directory: Path, legacy: bool, external: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from frame_sorter.io_utils import atomic_write_json, metadata_path_for
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    csv = folder.parent / "external.csv" if external else folder / "frame-sort-undo-custom.csv"
+    plan = analyze_folder(folder, output_csv=csv)
+    renamed = apply_rename(folder, plan.csv_path)
+
+    def downgrade(journal: Path, timestamp: int) -> None:
+        data = json.loads(journal.read_text(encoding="utf-8"))
+        for key in ("kind", "entry_count", "generation", "undo_plan_id"):
+            data.pop(key, None)
+        atomic_write_json(journal, data)
+        os.utime(journal, (timestamp, timestamp))
+
+    if legacy:
+        downgrade(renamed.journal_path, 1)
+    original_open = Path.open
+
+    def open_local(path, *args, **kwargs):
+        assert path.suffix.lower() not in {".jpg", ".jpeg"}
+        assert path.is_relative_to(folder)
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(Path, "open", open_local)
+        actions = inspect_folder_artifacts(folder)["actions"]
+        assert actions["undo"] and actions["rebuild"]
+        assert require_undo_cache(folder) == require_rebuild_cache(folder) == renamed.undo_csv_path
+    restore = folder / "restore.csv"
+    copyfile(renamed.undo_csv_path, restore)
+    copyfile(metadata_path_for(renamed.undo_csv_path), metadata_path_for(restore))
+    restored = apply_rename(folder, restore)
+    if legacy:
+        downgrade(restored.journal_path, 2)
+    restore.unlink()
+    metadata_path_for(restore).unlink()
+    assert inspect_folder_artifacts(folder)["actions"] == {
+        "analyze": True, "rename": False, "undo": False, "rebuild": False,
+    }
+    if external and legacy:
+        repeated = apply_rename(folder, analyze_folder(folder, output_csv=csv).csv_path)
+        downgrade(repeated.journal_path, 3)
+        csv.unlink()
+        metadata_path_for(csv).unlink()
+        assert require_undo_cache(folder) == repeated.undo_csv_path
+
+
+@pytest.mark.parametrize("has_plan_id", [False, True])
+def test_legacy_plan_name_does_not_override_incomplete_history(tmp_path: Path, has_plan_id: bool) -> None:
+    folder = _folder(tmp_path)
+    missing = folder / "frame-sort-undo-original.csv"
+    older = _write_completed_journal(folder, missing, "original")
+    os.utime(older, (1, 1))
+    pair = _write_pair(folder, "frame-sort-undo-latest")
+    latest = _write_completed_journal(folder, pair, "latest")
+    if has_plan_id:
+        data = json.loads(latest.read_text(encoding="utf-8"))
+        data["plan_id"] = "unknown"
+        latest.write_text(json.dumps(data), encoding="utf-8")
+
+    actions = inspect_folder_artifacts(folder)["actions"]
+    assert not actions["undo"] and not actions["rebuild"]
+
+
+def test_workflow_cli_unknown_kind_blocks_actions(frame_directory: Path) -> None:
+    from frame_sorter.io_utils import atomic_write_json
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    renamed = apply_rename(frame_directory, analyze_folder(frame_directory).csv_path)
+    data = json.loads(renamed.journal_path.read_text(encoding="utf-8"))
+    data["kind"] = "unknown"
+    atomic_write_json(renamed.journal_path, data)
+    assert not any(inspect_folder_artifacts(frame_directory)["actions"].values())
+
+
 def _folder(tmp_path: Path) -> Path:
     folder = tmp_path / "кадры"
     folder.mkdir()
@@ -334,6 +416,14 @@ def _folder(tmp_path: Path) -> Path:
 
 def _write_pair(folder: Path, stem: str, *, base_transaction_id: str | None = None) -> Path:
     folder.mkdir(exist_ok=True)
+    if stem.startswith("frame-sort-undo-"):
+        from frame_sorter.models import FrameSequence
+        from frame_sorter.renamer import _write_undo_plan
+
+        sequence = FrameSequence(folder, (), (), "test")
+        transaction_id = stem.removeprefix("frame-sort-undo-")
+        path, _ = _write_undo_plan(sequence, [], [], transaction_id=transaction_id, folder=folder)
+        return path
     csv_path = folder / f"{stem}.csv"
     csv_path.write_text("position,source_filename\n", encoding="utf-8", newline="")
     csv_path.with_suffix(".meta.json").write_text(
@@ -365,6 +455,7 @@ def _write_completed_journal(
         json.dumps(
             {
                 "transaction_id": transaction_id,
+                "entries": [],
                 "status": "completed",
                 "folder": str(folder),
                 "undo_csv_path": str(undo_csv),

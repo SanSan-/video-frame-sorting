@@ -37,6 +37,15 @@ def test_arbitrary_names_use_generated_targets(frame_directory: Path) -> None:
     assert sequence.frames[1].name == "кадр 4.jpg"
     assert sequence.target_names[0] == "frame_00000.jpg"
 
+def test_superscript_is_text_between_decimal_parts(tmp_path: Path) -> None:
+    for index in (10, 2):
+        (tmp_path / f"кадр1²{index}.jpg").touch()
+
+    sequence = validate_frames_directory(tmp_path)
+
+    assert [frame.name for frame in sequence.frames] == ["кадр1²2.jpg", "кадр1²10.jpg"]
+
+
 
 def test_directory_without_jpeg_is_rejected(tmp_path: Path) -> None:
     folder = tmp_path / "empty"
