@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from frame_sorter.analysis import ALGORITHM_VERSION
 from frame_sorter.web.workflow import (
     WorkflowArtifactError,
     inspect_folder_artifacts,
@@ -67,9 +68,11 @@ def test_complete_plan_pair_enables_rename_and_defers_validation(tmp_path: Path)
 
 def test_complete_undo_pair_dominates_plan_and_enables_rebuild(tmp_path: Path) -> None:
     folder = _folder(tmp_path)
-    _write_pair(folder, "frame-sort-plan")
+    plan = _write_pair(folder, "frame-sort-plan")
     undo = _write_pair(folder, "frame-sort-undo-abc123")
     journal = _write_completed_journal(folder, undo, "abc123")
+    newer = journal.stat().st_mtime_ns + 10_000_000
+    os.utime(plan, ns=(newer, newer))
 
     workflow = inspect_folder_artifacts(folder)
 
@@ -91,13 +94,16 @@ def test_complete_undo_pair_dominates_plan_and_enables_rebuild(tmp_path: Path) -
     assert require_undo_cache(folder) == undo
 
 
-def test_completed_undo_transaction_resets_workflow(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("older", "newer"), [(None, None), (None, 1), (1, 2)])
+def test_completed_undo_transaction_resets_workflow(
+    tmp_path: Path, older: int | None, newer: int | None
+) -> None:
     folder = _folder(tmp_path)
     _write_pair(folder, "frame-sort-plan")
     source_undo = _write_pair(folder, "frame-sort-undo-source")
     reverse_undo = _write_pair(folder, "frame-sort-undo-reverse")
-    _write_completed_journal(folder, source_undo, "source")
-    journal = _write_completed_journal(folder, reverse_undo, "reverse")
+    previous = _write_completed_journal(folder, source_undo, "source", generation=older)
+    journal = _write_completed_journal(folder, reverse_undo, "reverse", generation=newer)
     value = json.loads(journal.read_text(encoding="utf-8"))
     value["csv_path"] = str(source_undo)
     journal.write_text(
@@ -105,6 +111,10 @@ def test_completed_undo_transaction_resets_workflow(tmp_path: Path) -> None:
         encoding="utf-8",
         newline="",
     )
+    # Для журналов с номером поколения намеренно меняем временной порядок на обратный.
+    os.utime(previous, (1, 1) if newer is None else (3, 3))
+    os.utime(journal, (2, 2))
+    os.utime(folder / "frame-sort-plan.csv", (4, 4))
 
     workflow = inspect_folder_artifacts(folder)
 
@@ -118,6 +128,18 @@ def test_completed_undo_transaction_resets_workflow(tmp_path: Path) -> None:
     assert workflow["artifacts"]["undo_csv"] is None
     with pytest.raises(WorkflowArtifactError, match="Нет завершённой сортировки"):
         require_undo_cache(folder)
+
+
+@pytest.mark.parametrize("generation", [True, 0, -1, "2"])
+def test_invalid_generation_blocks_cached_actions(tmp_path: Path, generation: object) -> None:
+    folder = _folder(tmp_path)
+    undo = _write_pair(folder, "frame-sort-undo-sort")
+    _write_completed_journal(folder, undo, "sort", generation=generation)
+
+    workflow = inspect_folder_artifacts(folder)
+
+    assert not any(workflow["actions"].values())
+    assert any("неверное поколение" in warning for warning in workflow["warnings"])
 
 
 def test_undo_pair_without_journal_is_ignored(
@@ -187,12 +209,13 @@ def test_requested_plan_must_be_named_pair_inside_folder(tmp_path: Path) -> None
         resolve_cached_plan_for_rename(folder, outside)
 
 
-def test_old_plan_requires_analysis_after_algorithm_upgrade(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", ["local-return-v1", "local-return-v2"])
+def test_old_plan_requires_analysis_after_algorithm_upgrade(tmp_path: Path, version: str) -> None:
     folder = _folder(tmp_path)
     plan = _write_pair(folder, "frame-sort-plan")
     plan.with_suffix(".meta.json").write_text(
         json.dumps(
-            {"folder": str(folder), "algorithm_version": "local-return-v1"},
+            {"folder": str(folder), "algorithm_version": version},
             ensure_ascii=False,
         ),
         encoding="utf-8",
@@ -203,7 +226,7 @@ def test_old_plan_requires_analysis_after_algorithm_upgrade(tmp_path: Path) -> N
 
     assert workflow["actions"]["analyze"] is True
     assert workflow["actions"]["rename"] is False
-    assert any("требуется local-return-v2" in item for item in workflow["warnings"])
+    assert any(f"требуется {ALGORITHM_VERSION}" in item for item in workflow["warnings"])
 
 
 def test_latest_undo_transaction_requires_new_analysis(tmp_path: Path) -> None:
@@ -251,10 +274,9 @@ def test_new_plan_after_undo_transaction_enables_rename(tmp_path: Path) -> None:
         encoding="utf-8",
         newline="",
     )
-    plan = _write_pair(folder, "frame-sort-plan")
-    newer = journal.stat().st_mtime_ns + 10_000_000
-    os.utime(plan, ns=(newer, newer))
-    os.utime(plan.with_suffix(".meta.json"), ns=(newer, newer))
+    plan = _write_pair(folder, "frame-sort-plan", base_transaction_id="reverse")
+    os.utime(plan, (1, 1))
+    os.utime(plan.with_suffix(".meta.json"), (1, 1))
 
     workflow = inspect_folder_artifacts(folder)
 
@@ -310,13 +332,17 @@ def _folder(tmp_path: Path) -> Path:
     return folder.resolve()
 
 
-def _write_pair(folder: Path, stem: str) -> Path:
+def _write_pair(folder: Path, stem: str, *, base_transaction_id: str | None = None) -> Path:
     folder.mkdir(exist_ok=True)
     csv_path = folder / f"{stem}.csv"
     csv_path.write_text("position,source_filename\n", encoding="utf-8", newline="")
     csv_path.with_suffix(".meta.json").write_text(
         json.dumps(
-            {"folder": str(folder), "algorithm_version": "local-return-v2"},
+            {
+                "folder": str(folder),
+                "algorithm_version": ALGORITHM_VERSION,
+                "base_transaction_id": base_transaction_id,
+            },
             ensure_ascii=False,
         ),
         encoding="utf-8",
@@ -329,6 +355,8 @@ def _write_completed_journal(
     folder: Path,
     undo_csv: Path,
     transaction_id: str,
+    *,
+    generation: object = None,
 ) -> Path:
     state_dir = folder / ".frame-sort-state"
     state_dir.mkdir(exist_ok=True)
@@ -341,6 +369,7 @@ def _write_completed_journal(
                 "folder": str(folder),
                 "undo_csv_path": str(undo_csv),
                 "csv_path": str(folder / "frame-sort-plan.csv"),
+                **({"generation": generation} if generation is not None else {}),
             },
             ensure_ascii=False,
         ),

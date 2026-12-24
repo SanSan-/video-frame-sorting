@@ -58,7 +58,7 @@
 8. **Прямое переименование по устаревшему плану.**
    В [test_web_app.py](../../../tests/test_web_app.py) тест
    `test_direct_rename_rejects_stale_algorithm_without_changing_frames` передаёт согласованный план версии
-   `local-return-v1` в подтверждённый `POST /api/rename`. Принятая задача получает `failed`; имена и хеши JPEG
+   `local-return-v1` или `local-return-v2` в подтверждённый `POST /api/rename`. Задача получает `failed`. Имена и хеши JPEG
    сохраняются, журнал и обратный CSV не создаются. В [test_renamer.py](../../../tests/test_renamer.py)
    `test_plan_algorithm_is_checked_before_transaction` проверяет тот же отказ при предварительном просмотре
    и применении для устаревшей, отсутствующей и некорректной версии. Контракты:

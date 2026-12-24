@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import ExifTags, Image, ImageOps
 
 from frame_sorter.exceptions import AnalysisCancelledError, ValidationError
 from frame_sorter.io_utils import (
@@ -30,10 +30,11 @@ from frame_sorter.models import (
     FrameSequence,
 )
 
-ALGORITHM_VERSION = "local-return-v2"
+ALGORITHM_VERSION = "local-return-v3"
 DEFAULT_PLAN_NAME = "frame-sort-plan.csv"
 ProgressCallback = Callable[[dict[str, Any]], None]
 CancelCheck = Callable[[], bool]
+PixelKey = tuple[tuple[int, int], bytes]
 
 
 class _DisjointSet:
@@ -76,7 +77,7 @@ def analyze_frames(
         total=len(sequence.frames),
         message=f"Найдено кадров: {len(sequence.frames)}.",
     )
-    thumbnails, hashes, content_hashes = _load_features(
+    thumbnails, hashes, content_hashes, pixel_keys = _load_features(
         sequence,
         active_settings,
         emit_event=emit_event,
@@ -91,14 +92,14 @@ def analyze_frames(
         emit_event=emit_event,
         cancel_check=cancel_check,
     )
-    order, cluster_count = _stable_cluster_order(len(sequence.frames), matches)
+    order, cluster_count = _stable_cluster_order(pixel_keys, matches)
     metrics = _measure_order(thumbnails, order, adjacent)
     moved_count = sum(position != source for position, source in enumerate(order))
     strict_similarity_count = sum(
         match.acceptance_mode == "strict-known-lag" for match in matches
     )
     snapshot = frame_snapshot(sequence, content_hashes)
-    plan_id = _plan_id(active_settings, snapshot, order)
+    plan_id = _plan_id(active_settings, snapshot, order, sequence.base_transaction_id)
     _publish_plan(
         sequence,
         csv_path,
@@ -147,20 +148,22 @@ def _load_features(
     *,
     emit_event: ProgressCallback | None,
     cancel_check: CancelCheck | None,
-) -> tuple[np.ndarray, np.ndarray, dict[str, str]]:
+) -> tuple[np.ndarray, np.ndarray, dict[str, str], list[PixelKey]]:
     count = len(sequence.frames)
     thumbnails = np.empty(
         (count, settings.thumbnail_height, settings.thumbnail_width), dtype=np.uint8
     )
     hashes = np.empty((count, settings.hash_width * settings.hash_width), dtype=np.bool_)
     content_hashes: dict[str, str] = {}
+    pixel_keys: list[PixelKey] = []
     for position, frame in enumerate(sequence.frames):
         _raise_if_cancelled(cancel_check)
         try:
             encoded = frame.path.read_bytes()
             content_hashes[frame.name] = hashlib.sha256(encoded).hexdigest()
             with Image.open(io.BytesIO(encoded)) as source:
-                normalized = ImageOps.exif_transpose(source).convert("L")
+                normalized, pixel_key = _image_features(source)
+                pixel_keys.append(pixel_key)
                 thumbnail = normalized.resize(
                     (settings.thumbnail_width, settings.thumbnail_height),
                     Image.Resampling.BILINEAR,
@@ -182,7 +185,15 @@ def _load_features(
                 total=count,
                 message=f"Подготовлено кадров: {position + 1} из {count}.",
             )
-    return thumbnails, hashes, content_hashes
+    return thumbnails, hashes, content_hashes, pixel_keys
+
+
+def _image_features(source: Image.Image) -> tuple[Image.Image, PixelKey]:
+    # Для кадров без поворота не нужна дополнительная полноразмерная копия.
+    orientation = source.getexif().get(ExifTags.Base.Orientation, 1)
+    image = source if orientation == 1 else ImageOps.exif_transpose(source)
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    return image.convert("L"), (rgb.size, hashlib.sha256(rgb.tobytes()).digest())
 
 
 def _adjacent_costs(thumbnails: np.ndarray) -> np.ndarray:
@@ -334,17 +345,27 @@ def _nearest_return_candidate(
 
 
 def _stable_cluster_order(
-    frame_count: int, matches: list[DuplicateMatch]
+    pixel_keys: list[PixelKey], matches: list[DuplicateMatch]
 ) -> tuple[list[int], int]:
-    groups = _DisjointSet(frame_count)
+    groups = _DisjointSet(len(pixel_keys))
     for match in matches:
         groups.union(match.source_index, match.duplicate_index)
     components: dict[int, list[int]] = defaultdict(list)
-    for index in range(frame_count):
+    for index in range(len(pixel_keys)):
         components[groups.find(index)].append(index)
-    ordered_components = sorted(components.values(), key=lambda values: values[0])
-    cluster_count = sum(len(values) > 1 for values in ordered_components)
-    return [index for values in ordered_components for index in values], cluster_count
+    # Обход по возрастанию уже задаёт порядок групп по первому появлению.
+    cluster_count = sum(len(values) > 1 for values in components.values())
+
+    # Сохраняем места изображений, назначая одинаковым кадрам имена в исходном порядке.
+    sources: dict[PixelKey, list[int]] = defaultdict(list)
+    for index in reversed(range(len(pixel_keys))):
+        sources[pixel_keys[index]].append(index)
+    order = [
+        sources[pixel_keys[index]].pop()
+        for component in components.values()
+        for index in component
+    ]
+    return order, cluster_count
 
 
 def _measure_order(
@@ -398,6 +419,7 @@ def _publish_plan(
         "schema_version": 1,
         "algorithm_version": ALGORITHM_VERSION,
         "plan_id": plan_id,
+        "base_transaction_id": sequence.base_transaction_id,
         "folder": str(sequence.folder),
         "naming_mode": sequence.naming_mode,
         "target_names": list(sequence.target_names),
@@ -447,9 +469,11 @@ def _plan_id(
     settings: AnalysisSettings,
     snapshot: list[dict[str, int | str]],
     order: list[int],
+    base_transaction_id: str | None,
 ) -> str:
     payload = {
         "algorithm_version": ALGORITHM_VERSION,
+        "base_transaction_id": base_transaction_id,
         "settings": settings.to_dict(),
         "snapshot_sha256": snapshot_digest(snapshot),
         "order": order,

@@ -46,6 +46,25 @@ def test_apply_preserves_content_and_undo_restores_names(
     assert content_hashes(frame_directory) == original
 
 
+def test_apply_rechecks_transaction_after_successful_preview(frame_directory: Path) -> None:
+    plan = analyze_folder(frame_directory)
+    original = content_hashes(frame_directory)
+    preview_rename(frame_directory, plan.csv_path)
+    renamed = apply_rename(frame_directory, plan.csv_path)
+    restored = apply_rename(frame_directory, renamed.undo_csv_path)
+
+    with pytest.raises(ValidationError, match="новый анализ"):
+        preview_rename(frame_directory, plan.csv_path)
+    with pytest.raises(ValidationError, match="новый анализ"):
+        apply_rename(frame_directory, plan.csv_path)
+
+    assert content_hashes(frame_directory) == original
+    assert set(restored.journal_path.parent.glob("transaction-*.json")) == {
+        renamed.journal_path,
+        restored.journal_path,
+    }
+
+
 def test_failure_during_first_phase_rolls_back(
     frame_directory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -71,6 +90,7 @@ def test_failure_during_first_phase_rolls_back(
     journals = list((frame_directory / ".frame-sort-state").glob("transaction-*.json"))
     assert len(journals) == 1
     assert json.loads(journals[0].read_text(encoding="utf-8"))["status"] == "rolled_back"
+    assert preview_rename(frame_directory, plan).rename_count > 0
 
 
 def test_modified_csv_is_rejected(frame_directory: Path, tmp_path: Path) -> None:
@@ -84,7 +104,22 @@ def test_modified_csv_is_rejected(frame_directory: Path, tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize("operation", [preview_rename, apply_rename])
-@pytest.mark.parametrize("algorithm_version", ["local-return-v1", None, []])
+def test_missing_transaction_binding_requires_analysis(frame_directory: Path, operation) -> None:
+    plan = analyze_folder(frame_directory)
+    metadata = json.loads(plan.metadata_path.read_text(encoding="utf-8"))
+    assert metadata.pop("base_transaction_id") is None
+    renamer.atomic_write_json(plan.metadata_path, metadata)
+    original = content_hashes(frame_directory)
+
+    with pytest.raises(ValidationError, match="новый анализ"):
+        operation(frame_directory, plan.csv_path)
+
+    assert content_hashes(frame_directory) == original
+    assert not (frame_directory / ".frame-sort-state").exists()
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+@pytest.mark.parametrize("algorithm_version", ["local-return-v1", "local-return-v2", None, []])
 def test_plan_algorithm_is_checked_before_transaction(
     frame_directory: Path,
     operation,

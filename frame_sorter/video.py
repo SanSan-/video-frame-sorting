@@ -178,7 +178,7 @@ def rebuild_video(
             frame_count,
             source_timing.total_duration,
             source_timing.durations[-1],
-            source_duration if source_has_audio else source_timing.total_duration,
+            source_duration,
             audio_timestamp_repair,
             audio_stream_index,
         )
@@ -223,16 +223,7 @@ def rebuild_video(
             output_timing=output_timing,
             output_duration=output_duration,
         )
-        if output.exists():
-            raise VideoRebuildError(
-                f"Итоговый файл появился во время пересборки и не будет перезаписан: {output}"
-            )
-        try:
-            os.replace(temporary_output, output)
-        except OSError as exc:
-            raise VideoRebuildError(
-                f"Не удалось опубликовать проверенное видео: {output}"
-            ) from exc
+        _publish_video(temporary_output, output)
         temporary_output = None
     finally:
         _remove_temporary_file(manifest_path)
@@ -256,6 +247,25 @@ def rebuild_video(
         source_duration_seconds=float(source_duration),
         output_duration_seconds=float(output_duration),
     )
+
+
+def _publish_video(temporary: Path, output: Path) -> None:
+    conflict = f"Итоговый файл появился во время пересборки и не будет перезаписан: {output}"
+    if output.exists():
+        raise VideoRebuildError(conflict)
+    try:
+        # В Windows rename отказывает при занятом имени. На POSIX это гарантирует link.
+        if os.name == "nt":
+            os.rename(temporary, output)
+        else:
+            os.link(temporary, output)
+            _remove_temporary_file(temporary)
+    except FileExistsError as exc:
+        raise VideoRebuildError(conflict) from exc
+    except OSError as exc:
+        raise VideoRebuildError(
+            f"Не удалось опубликовать проверенное видео: {output}"
+        ) from exc
 
 
 def _resolve_original_video(folder: Path, value: str | Path | None) -> Path:
@@ -488,7 +498,7 @@ def _audio_frame_duration(frame: dict[str, Any], stream: dict[str, Any]) -> Deci
     )
     if duration is not None:
         return duration
-    samples = _positive_decimal(frame.get("nb_samples"))
+    samples = _audio_frame_samples(frame)
     sample_rate = _positive_decimal(stream.get("sample_rate"))
     return samples / sample_rate if samples and sample_rate else None
 
@@ -505,18 +515,13 @@ def _audio_timestamp_repair(probe: _MediaProbe) -> _AudioTimestampRepair | None:
         return None
     duration = _positive_decimal(stream.get("duration")) or probe.reported_duration
     sample_rate = _optional_integer(stream.get("sample_rate"))
-    sample_counts = tuple(_optional_integer(frame.get("nb_samples")) for frame in frames)
-    if (
-        duration is None
-        or sample_rate is None
-        or sample_rate <= 0
-        or any(value is None or value <= 0 for value in sample_counts)
+    if duration is None or sample_rate is None or sample_rate <= 0:
+        return None
+    samples_per_packet = _audio_frame_samples(frames[0])
+    if samples_per_packet is None or any(
+        _audio_frame_samples(frame) != samples_per_packet for frame in frames
     ):
         return None
-    unique_sample_counts = {int(value) for value in sample_counts if value is not None}
-    if len(unique_sample_counts) != 1:
-        return None
-    samples_per_packet = unique_sample_counts.pop()
     try:
         first_timestamp = _frame_timestamp(frames[0], 0)
         last_timestamp = _frame_timestamp(frames[-1], len(frames) - 1)
@@ -528,9 +533,7 @@ def _audio_timestamp_repair(probe: _MediaProbe) -> _AudioTimestampRepair | None:
         or Decimal(samples_per_packet) / Decimal(sample_rate)
     )
     timestamp_duration = last_timestamp - first_timestamp + last_duration
-    sample_duration = Decimal(
-        sum(int(value) for value in sample_counts if value is not None)
-    ) / Decimal(sample_rate)
+    sample_duration = Decimal(len(frames) * samples_per_packet) / sample_rate
     sample_tolerance = max(Decimal("0.002"), Decimal(1) / Decimal(sample_rate))
     timestamp_tolerance = max(Decimal("0.100"), duration * Decimal("0.005"))
     if (
@@ -879,7 +882,13 @@ def _verify_audio_preserved(
             )
         source_samples = _audio_sample_count(source_probe.audio_frames)
         output_samples = _audio_sample_count(output_probe.audio_frames)
-        if source_samples is not None and output_samples != source_samples:
+        if source_samples is None or output_samples is None:
+            role = "исходного" if source_samples is None else "итогового"
+            raise VideoRebuildError(
+                f"Невозможно установить число сэмплов {role} аудиопотока: "
+                "отсутствует или некорректно значение nb_samples аудиокадра."
+            )
+        if output_samples != source_samples:
             raise VideoRebuildError(
                 "Проверка итогового видео не пройдена: число аудиосэмплов отличается "
                 f"от исходного ({output_samples} вместо {source_samples})."
@@ -928,11 +937,24 @@ def _verify_last_frame_duration(
     )
 
 
-def _audio_sample_count(frames: tuple[dict[str, Any], ...]) -> int | None:
-    values = tuple(_optional_integer(frame.get("nb_samples")) for frame in frames)
-    if any(value is None or value < 0 for value in values):
+def _audio_frame_samples(frame: dict[str, Any]) -> int | None:
+    """Принимает только положительное целое число сэмплов без округления."""
+    value = frame.get("nb_samples")
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = _optional_integer(value)
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         return None
-    return sum(int(value) for value in values if value is not None)
+    return value
+
+
+def _audio_sample_count(frames: tuple[dict[str, Any], ...]) -> int | None:
+    total = 0
+    for frame in frames:
+        samples = _audio_frame_samples(frame)
+        if samples is None:
+            return None
+        total += samples
+    return total
 
 
 def _integer(value: Any, label: str) -> int:

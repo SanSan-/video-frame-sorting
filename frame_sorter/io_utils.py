@@ -7,8 +7,9 @@ import json
 import os
 import re
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.models import FrameEntry, FrameSequence
@@ -22,10 +23,28 @@ SUPPORTED_EXTENSIONS = frozenset({".jpg", ".jpeg"})
 _NATURAL_PART_RE = re.compile(r"(\d+)")
 
 
+@dataclass(frozen=True)
+class TransactionRevision:
+    """Порядок завершённых транзакций, включая журналы без номера поколения."""
+
+    journal_path: Path
+    transaction_id: str
+    generation: int
+    legacy_mtime_ns: int
+
+    @property
+    def order_key(self) -> tuple[int, int, str]:
+        return self.generation, self.legacy_mtime_ns, self.journal_path.name
+
+
 def validate_frames_directory(folder: str | Path) -> FrameSequence:
     """Проверяет один каталог и задаёт естественный исходный порядок JPEG."""
     root = _resolve_frames_root(folder)
-    _ensure_no_incomplete_transaction(root)
+    latest = max(
+        (revision for revision, _ in completed_transactions(root)),
+        key=lambda revision: revision.order_key,
+        default=None,
+    )
     paths = _collect_frame_paths(root)
     frames = _build_frame_entries(paths)
     target_names, naming_mode = _build_target_names(paths)
@@ -34,6 +53,8 @@ def validate_frames_directory(folder: str | Path) -> FrameSequence:
         frames=frames,
         target_names=target_names,
         naming_mode=naming_mode,
+        base_transaction_id=latest.transaction_id if latest else None,
+        transaction_generation=latest.generation if latest else 0,
     )
 
 
@@ -210,30 +231,55 @@ def metadata_path_for(csv_path: Path) -> Path:
     return csv_path.with_suffix(".meta.json")
 
 
-def _ensure_no_incomplete_transaction(folder: Path) -> None:
+def completed_transactions(folder: Path) -> Iterator[tuple[TransactionRevision, dict[str, Any]]]:
+    """Читает журналы и блокирует работу до восстановления незавершённых транзакций."""
     state_dir = folder / STATE_DIRECTORY_NAME
-    if not state_dir.exists():
-        return
-    for journal in sorted(state_dir.glob("transaction-*.json")):
+    for journal in state_dir.glob("transaction-*.json"):
         try:
             data = json.loads(journal.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise TransactionError(
                 f"Не удалось проверить журнал транзакции {journal}: {exc}"
             ) from exc
-        if data.get("status") not in {"completed", "rolled_back"}:
+        if not isinstance(data, dict):
+            raise TransactionError(f"Журнал {journal.name} не является объектом JSON.")
+        if data.get("status") == "rolled_back":
+            continue
+        if data.get("status") != "completed":
             raise TransactionError(
                 "Обнаружена незавершённая транзакция. Сначала требуется восстановление: "
                 f"{journal}"
             )
+        yield _transaction_revision(journal, data), data
+
+
+def _transaction_revision(journal: Path, data: dict[str, Any]) -> TransactionRevision:
+    transaction_id = data.get("transaction_id")
+    if (
+        not isinstance(transaction_id, str)
+        or not transaction_id
+        or journal.name != f"transaction-{transaction_id}.json"
+    ):
+        raise TransactionError(f"Журнал {journal.name} содержит неверный идентификатор.")
+    if "generation" in data:
+        generation = data["generation"]
+        if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
+            raise TransactionError(f"Журнал {journal.name} содержит неверное поколение.")
+        return TransactionRevision(journal, transaction_id, generation, 0)
+    try:
+        return TransactionRevision(journal, transaction_id, 0, journal.stat().st_mtime_ns)
+    except OSError as exc:
+        raise TransactionError(f"Не удалось проверить дату журнала {journal}: {exc}") from exc
 
 
 __all__ = [
     "FRAME_NAME_RE",
     "STATE_DIRECTORY_NAME",
     "SUPPORTED_EXTENSIONS",
+    "TransactionRevision",
     "atomic_write_json",
     "atomic_write_text",
+    "completed_transactions",
     "file_sha256",
     "frame_content_hashes",
     "frame_snapshot",

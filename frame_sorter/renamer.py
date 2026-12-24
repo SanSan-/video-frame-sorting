@@ -180,6 +180,7 @@ def _prepare_transaction(
     journal: dict[str, Any] = {
         "schema_version": 1,
         "transaction_id": transaction_id,
+        "generation": sequence.transaction_generation + 1,
         "status": "prepared",
         "folder": str(folder),
         "plan_id": metadata["plan_id"],
@@ -342,6 +343,11 @@ def _validated_metadata(sequence: FrameSequence, plan_path: Path) -> dict[str, A
         raise ValidationError("Метаданные не содержат корректный plan_id.")
     if metadata.get("folder") != str(sequence.folder):
         raise ValidationError("CSV был создан для другого каталога.")
+    if metadata["algorithm_version"] == ALGORITHM_VERSION and (
+        "base_transaction_id" not in metadata
+        or metadata["base_transaction_id"] != sequence.base_transaction_id
+    ):
+        raise ValidationError("План не соответствует истории переименований. Выполните новый анализ.")
     if metadata.get("csv_sha256") != file_sha256(plan_path):
         raise ValidationError("CSV изменился после анализа; создайте новый план.")
     current_snapshot = frame_snapshot(sequence, frame_content_hashes(sequence))

@@ -51,6 +51,8 @@ class FrameSequence:
     frames: tuple[FrameEntry, ...]
     target_names: tuple[str, ...]
     naming_mode: str
+    base_transaction_id: str | None = None
+    transaction_generation: int = 0
 
 
 @dataclass(frozen=True)

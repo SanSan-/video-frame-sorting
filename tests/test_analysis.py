@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 import numpy as np
+from PIL import ExifTags, Image
 
 from frame_sorter.analysis import _adjacent_costs, _find_disruptive_returns
 from frame_sorter.exceptions import ValidationError
@@ -40,6 +41,44 @@ def test_analysis_creates_two_column_csv_and_groups_return(
     assert metadata["frame_count"] == 12
     assert metadata["summary"]["duplicate_count"] >= 1
     assert len(metadata["snapshot"]) == 12
+
+
+@pytest.mark.parametrize(
+    ("repeated", "returned", "orientation", "order"),
+    [
+        ((0, 0, 0), (0, 0, 0), 1, [0, 1, 2, 4, 3, 5]),
+        ((0, 0, 0), (0, 0, 0), 6, [0, 4, 1, 2, 3, 5]),
+        ((255, 0, 0), (76, 76, 76), 1, [0, 4, 1, 2, 3, 5]),
+    ],
+)
+def test_return_preserves_source_order_only_for_identical_pixels(
+    tmp_path: Path,
+    repeated: tuple[int, int, int],
+    returned: tuple[int, int, int],
+    orientation: int,
+    order: list[int],
+) -> None:
+    bright = (100, 100, 100) if repeated == returned else (200, 200, 200)
+    colors = [repeated, repeated, repeated, bright, returned, bright]
+    paths = [tmp_path / f"frame_{index:05d}.jpg" for index in range(len(colors))]
+    for index, color in enumerate(colors):
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = orientation if index == 4 else 1
+        Image.new("RGB", (32, 24), color).save(
+            paths[index], quality=100, exif=exif, comment=str(index).encode("ascii")
+        )
+    assert paths[0].read_bytes() != paths[4].read_bytes()
+
+    result = analyze_folder(tmp_path)
+
+    with result.csv_path.open(encoding="utf-8", newline="") as stream:
+        names = [row["source_filename"] for row in csv.DictReader(stream)]
+    assert names == [paths[index].name for index in order]
+    metadata = json.loads(result.metadata_path.read_text(encoding="utf-8"))
+    assert [(m["source_index"], m["duplicate_index"]) for m in metadata["matches"]] == [(0, 4)]
+    assert metadata["summary"]["moved_count"] == result.moved_count == sum(
+        position != source for position, source in enumerate(order)
+    )
 
 
 def test_analysis_emits_monotonic_terminal_progress(

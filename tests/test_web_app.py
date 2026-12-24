@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -157,8 +158,10 @@ def test_only_one_background_job_is_active(tmp_path: Path, monkeypatch) -> None:
     assert _wait(client, first.json()["job_id"])["status"] == "completed"
 
 
+@pytest.mark.parametrize("version", ["local-return-v1", "local-return-v2"])
 def test_direct_rename_rejects_stale_algorithm_without_changing_frames(
     frame_directory: Path,
+    version: str,
 ) -> None:
     from frame_sorter.io_utils import atomic_write_json
     from frame_sorter.service import analyze_folder
@@ -166,7 +169,7 @@ def test_direct_rename_rejects_stale_algorithm_without_changing_frames(
 
     analysis = analyze_folder(frame_directory)
     metadata = json.loads(analysis.metadata_path.read_text(encoding="utf-8"))
-    metadata["algorithm_version"] = "local-return-v1"
+    metadata["algorithm_version"] = version
     atomic_write_json(analysis.metadata_path, metadata)
     before = content_hashes(frame_directory)
     client = TestClient(web_app.app)
@@ -185,6 +188,73 @@ def test_direct_rename_rejects_stale_algorithm_without_changing_frames(
     assert not (frame_directory / ".frame-sort-state").exists()
     assert not list(frame_directory.glob(".frame-sort-*.tmp"))
     assert not list(frame_directory.glob("frame-sort-undo-*.csv"))
+
+
+def test_direct_rename_rejects_restored_plan_after_undo(frame_directory: Path) -> None:
+    from frame_sorter.service import analyze_folder, apply_rename
+    from tests.conftest import content_hashes
+
+    plan = analyze_folder(frame_directory)
+    previous_pair = {path: path.read_bytes() for path in (plan.csv_path, plan.metadata_path)}
+    original = content_hashes(frame_directory)
+    renamed = apply_rename(frame_directory, plan.csv_path)
+    restored = apply_rename(frame_directory, renamed.undo_csv_path)
+    analyze_folder(frame_directory)
+    newer = restored.journal_path.stat().st_mtime_ns + 10_000_000_000
+    for path, data in previous_pair.items():
+        path.write_bytes(data)
+        os.utime(path, ns=(newer, newer))
+    client = TestClient(web_app.app)
+    started = client.post(
+        "/api/rename",
+        headers=ORIGIN,
+        json={"folder": str(frame_directory), "confirm": True},
+    )
+
+    assert started.status_code == 202
+    completed = _wait(client, started.json()["job_id"])
+    assert completed["status"] == "failed"
+    assert "новый анализ" in completed["error"]
+    assert content_hashes(frame_directory) == original
+    assert set(restored.journal_path.parent.glob("transaction-*.json")) == {
+        renamed.journal_path,
+        restored.journal_path,
+    }
+    assert set(frame_directory.glob("frame-sort-undo-*.csv")) == {
+        renamed.undo_csv_path,
+        restored.undo_csv_path,
+    }
+    assert not list(frame_directory.glob(".frame-sort-*.tmp"))
+    assert web_app.inspect_folder_artifacts(frame_directory)["actions"]["rename"] is False
+
+
+def test_direct_rename_accepts_new_analysis_after_undo(frame_directory: Path) -> None:
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    plan = analyze_folder(frame_directory)
+    original_csv = plan.csv_path.read_bytes()
+    renamed = apply_rename(frame_directory, plan.csv_path)
+    restored = apply_rename(frame_directory, renamed.undo_csv_path)
+    newer = restored.journal_path.stat().st_mtime_ns + 10_000_000_000
+    os.utime(renamed.journal_path, ns=(newer, newer))
+    assert web_app.inspect_folder_artifacts(frame_directory)["actions"]["analyze"]
+
+    fresh = analyze_folder(frame_directory)
+    metadata = json.loads(fresh.metadata_path.read_text(encoding="utf-8"))
+    assert fresh.csv_path.read_bytes() == original_csv
+    assert fresh.plan_id != plan.plan_id
+    assert metadata["base_transaction_id"] == restored.transaction_id
+    assert web_app.inspect_folder_artifacts(frame_directory)["actions"]["rename"]
+    client = TestClient(web_app.app)
+    started = client.post(
+        "/api/rename",
+        headers=ORIGIN,
+        json={"folder": str(frame_directory), "confirm": True},
+    )
+    assert started.status_code == 202
+    completed = _wait(client, started.json()["job_id"])
+    assert completed["status"] == "completed"
+    assert completed["rebuild_ready"] is True
 
 
 def test_rebuild_requires_rename_confirmation_and_new_output(tmp_path: Path, monkeypatch) -> None:

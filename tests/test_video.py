@@ -61,6 +61,26 @@ def _install_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(video.shutil, "which", lambda name: f"C:/tools/{name}.exe")
 
 
+def _stub_media_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    source: dict[str, Any],
+    output: dict[str, Any],
+) -> list[list[str]]:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        if Path(command[0]).stem.casefold() == "ffprobe":
+            payload = output if command[-1].endswith(".building.mp4") else source
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+        Path(command[-1]).write_bytes(b"rebuilt")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    _install_tools(monkeypatch)
+    monkeypatch.setattr(video.subprocess, "run", fake_run)
+    return commands
+
+
 def test_rebuild_uses_natural_order_and_publishes_verified_mp4(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -210,6 +230,29 @@ def test_ffmpeg_output_limit_cannot_precede_video_timeline(
     assert _option(command, "-bsf:v") == (
         "setts=duration=if(eq(N\\,2)\\,18000\\,DURATION)"
     )
+
+
+def test_silent_rebuild_uses_container_limit_but_verifies_video_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    (folder / "one.jpg").write_bytes(b"jpeg")
+    (tmp_path / "frames.mp4").write_bytes(b"original")
+    source = _probe_payload(["0"], duration="2", audio=False, last_duration="2")
+    source["format"]["duration"] = "3"
+    output = _probe_payload(["0"], duration="2", audio=False, last_duration="2")
+    commands = _stub_media_tools(monkeypatch, source, output)
+
+    result = rebuild_video(folder)
+
+    command = next(item for item in commands if "-bsf:v" in item)
+    assert _option(command, "-t") == "3"
+    assert _option(command, "-vf") == "trim=end=2"
+    assert result.audio_copied is False
+    assert result.source_duration_seconds == 3
+    assert result.output_duration_seconds == 2
+    assert result.output_video.read_bytes() == b"rebuilt"
 
 
 @pytest.mark.parametrize("unsupported_first", [False, True], ids=["first-aac", "later-aac"])
@@ -504,6 +547,50 @@ def test_consistent_aac_timestamps_keep_plain_stream_copy() -> None:
     )
 
     assert video._audio_timestamp_repair(probe) is None
+
+
+@pytest.mark.parametrize(
+    ("side", "replacement", "error"),
+    [
+        pytest.param("source", {}, "исходного аудиопотока", id="source-missing"),
+        pytest.param("output", {}, "итогового аудиопотока", id="output-missing"),
+        pytest.param("source", {"nb_samples": "N/A"}, "исходного аудиопотока", id="source-invalid"),
+        pytest.param("output", {"nb_samples": -1}, "итогового аудиопотока", id="output-negative"),
+        pytest.param("source", {"nb_samples": 0}, "исходного аудиопотока", id="source-zero"),
+        pytest.param("output", {"nb_samples": 1024.5}, "итогового аудиопотока", id="output-fraction"),
+        pytest.param("source", {"nb_samples": True}, "исходного аудиопотока", id="source-boolean"),
+        pytest.param("output", {"nb_samples": 1023}, "3071 вместо 3072", id="lost-one"),
+    ],
+)
+def test_rebuild_rejects_unverified_audio_samples_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    side: str, replacement: dict[str, Any], error: str,
+) -> None:
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    (folder / "one.jpg").write_bytes(b"jpeg")
+    original = tmp_path / "frames.mp4"
+    original.write_bytes(b"original")
+    source = _probe_payload(["0"], duration="0.192", audio=True)
+    output = _probe_payload(["0"], duration="0.192", audio=True)
+    for payload in (source, output):
+        payload["streams"][1]["sample_rate"] = "16000"
+        payload["frames"].extend(
+            {"media_type": "audio", "stream_index": 1, "nb_samples": 1024}
+            for _ in range(3)
+        )
+    modified = source if side == "source" else output
+    modified["frames"][2].pop("nb_samples")
+    modified["frames"][2].update(replacement)
+    _stub_media_tools(monkeypatch, source, output)
+
+    with pytest.raises(VideoRebuildError, match=error):
+        rebuild_video(folder)
+
+    assert original.read_bytes() == b"original"
+    assert not (tmp_path / "frames_sorted.mp4").exists()
+    assert not list(tmp_path.glob("*.building.mp4"))
+    assert not list(tmp_path.glob("*.ffconcat"))
 
 
 def test_output_verification_rejects_lost_audio_frames() -> None:

@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from frame_sorter.analysis import ALGORITHM_VERSION
-from frame_sorter.io_utils import STATE_DIRECTORY_NAME, metadata_path_for
+from frame_sorter.exceptions import TransactionError
+from frame_sorter.io_utils import TransactionRevision, completed_transactions, metadata_path_for
 
 PLAN_CSV_NAME = "frame-sort-plan.csv"
 UNDO_CSV_GLOB = "frame-sort-undo-*.csv"
@@ -27,16 +28,14 @@ class _ArtifactCandidate:
     csv_path: Path
     metadata_path: Path
     journal_path: Path | None = None
+    base_transaction_id: str | None = None
 
 
 @dataclass(frozen=True)
 class _TransactionRecord:
     kind: str
-    transaction_id: str
-    journal_path: Path
-    csv_path: Path
+    revision: TransactionRevision
     undo_csv_path: Path
-    mtime_ns: int
 
 
 def inspect_folder_artifacts(folder: Path) -> dict[str, Any]:
@@ -78,10 +77,13 @@ def _classify_artifacts(
     plan_is_newer = (
         plan is not None
         and transaction is not None
-        and _candidate_mtime_ns(plan) > transaction.mtime_ns
+        and plan.base_transaction_id == transaction.revision.transaction_id
     )
     undo: _ArtifactCandidate | None = None
     if blocked:
+        plan = None
+    elif transaction is None and plan is not None and plan.base_transaction_id is not None:
+        warnings.append("Не найден журнал переименования, указанный в плане. Нужен новый анализ.")
         plan = None
     elif transaction is not None and not plan_is_newer:
         plan = None
@@ -221,7 +223,7 @@ def require_rebuild_cache(folder: Path) -> Path:
             "Нет завершённой сортировки, которую подтверждает обратный CSV."
         )
     plan = _inspect_pair(root, root / PLAN_CSV_NAME, PLAN_ARTIFACT_LABEL, [])
-    if plan is not None and _candidate_mtime_ns(plan) > transaction.mtime_ns:
+    if plan is not None and plan.base_transaction_id == transaction.revision.transaction_id:
         raise WorkflowArtifactError(
             "После последней транзакции создан новый план; сначала примените его."
         )
@@ -329,7 +331,11 @@ def _inspect_pair(
             f"{metadata.get('algorithm_version')!r}; требуется {ALGORITHM_VERSION}."
         )
         return None
-    return _ArtifactCandidate(csv_path, metadata_path)
+    return _ArtifactCandidate(
+        csv_path,
+        metadata_path,
+        base_transaction_id=metadata.get("base_transaction_id") if metadata else None,
+    )
 
 
 def _candidate_from_transaction(
@@ -337,10 +343,11 @@ def _candidate_from_transaction(
     transaction: _TransactionRecord,
     warnings: list[str],
 ) -> _ArtifactCandidate | None:
-    expected = root / f"frame-sort-undo-{transaction.transaction_id}.csv"
+    revision = transaction.revision
+    expected = root / f"frame-sort-undo-{revision.transaction_id}.csv"
     if transaction.undo_csv_path != expected:
         warnings.append(
-            f"Журнал {transaction.journal_path.name} указывает неожиданный обратный CSV."
+            f"Журнал {revision.journal_path.name} указывает неожиданный обратный CSV."
         )
         return None
     candidate = _inspect_pair(root, expected, "обратного CSV", warnings)
@@ -349,7 +356,7 @@ def _candidate_from_transaction(
     return _ArtifactCandidate(
         candidate.csv_path,
         candidate.metadata_path,
-        transaction.journal_path,
+        revision.journal_path,
     )
 
 
@@ -403,59 +410,29 @@ def _transaction_state(
     root: Path,
     warnings: list[str],
 ) -> tuple[_TransactionRecord | None, bool]:
-    state_dir = root / STATE_DIRECTORY_NAME
-    if not state_dir.is_dir():
-        return None, False
-    completed: list[_TransactionRecord] = []
+    latest: _TransactionRecord | None = None
     blocked = False
-    for journal_path in state_dir.glob("transaction-*.json"):
-        try:
-            value = json.loads(journal_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            warnings.append(
-                f"Журнал {journal_path.name} не удалось классифицировать: {exc}"
-            )
-            blocked = True
-            continue
-        if not isinstance(value, dict):
-            warnings.append(f"Журнал {journal_path.name} не является объектом JSON.")
-            blocked = True
-            continue
-        status = value.get("status")
-        if status == "rolled_back":
-            continue
-        if status != "completed":
-            warnings.append(
-                f"Обнаружена незавершённая транзакция: {journal_path.name}."
-            )
-            blocked = True
-            continue
-        record = _parse_completed_transaction(root, journal_path, value, warnings)
-        if record is None:
-            blocked = True
-        else:
-            completed.append(record)
-    latest = max(
-        completed,
-        key=lambda item: (item.mtime_ns, item.journal_path.name),
-        default=None,
-    )
+    try:
+        for revision, value in completed_transactions(root):
+            record = _parse_completed_transaction(root, revision, value, warnings)
+            if record is None:
+                blocked = True
+            elif latest is None or revision.order_key > latest.revision.order_key:
+                latest = record
+    except TransactionError as exc:
+        warnings.append(str(exc))
+        blocked = True
     return latest, blocked
 
 
 def _parse_completed_transaction(
     root: Path,
-    journal_path: Path,
+    revision: TransactionRevision,
     value: dict[str, Any],
     warnings: list[str],
 ) -> _TransactionRecord | None:
-    transaction_id = value.get("transaction_id")
-    if (
-        not isinstance(transaction_id, str)
-        or not transaction_id
-        or journal_path.name != f"transaction-{transaction_id}.json"
-        or not _same_path(value.get("folder"), root)
-    ):
+    journal_path = revision.journal_path
+    if not _same_path(value.get("folder"), root):
         warnings.append(
             f"Журнал {journal_path.name} содержит несогласованные реквизиты транзакции."
         )
@@ -469,14 +446,7 @@ def _parse_completed_transaction(
         )
         return None
     kind = "undo" if csv_path.name.startswith("frame-sort-undo-") else "sort"
-    return _TransactionRecord(
-        kind=kind,
-        transaction_id=transaction_id,
-        journal_path=journal_path,
-        csv_path=csv_path,
-        undo_csv_path=undo_csv_path,
-        mtime_ns=_safe_mtime_ns(journal_path),
-    )
+    return _TransactionRecord(kind=kind, revision=revision, undo_csv_path=undo_csv_path)
 
 
 def _record_csv_path(
@@ -489,13 +459,6 @@ def _record_csv_path(
     if path.parent != root or path.suffix.casefold() != ".csv":
         raise WorkflowArtifactError("CSV находится вне выбранного каталога")
     return path
-
-
-def _candidate_mtime_ns(candidate: _ArtifactCandidate) -> int:
-    return max(
-        _safe_mtime_ns(candidate.csv_path),
-        _safe_mtime_ns(candidate.metadata_path),
-    )
 
 
 def _same_path(value: Any, expected: Path) -> bool:
