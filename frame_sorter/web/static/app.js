@@ -331,7 +331,14 @@ async function runRefresh(options = {}) {
   try {
     await refreshWorkflow(options);
   } catch (error) {
-    showError(error);
+    clearWorkflow();
+    if (!state.busy) {
+      showError(error);
+      return;
+    }
+    state.refreshing = false;
+    appendLog(error.message);
+    renderWorkflow();
   }
 }
 
@@ -418,6 +425,9 @@ async function refreshAfterTerminal(job) {
 async function finishJob(jobId) {
   if (String(state.currentJob?.job_id || "") !== String(jobId)) return;
   closeEventStream();
+  state.selectionGeneration += 1;
+  state.refreshing = false;
+  clearWorkflow();
   const job = await loadJob(jobId);
   if (state.currentJob?.job_id !== jobId) return;
   renderJob(job);
@@ -502,6 +512,7 @@ async function startJob(path, payload, message) {
   updateInteractionState();
   try {
     const job = await post(path, payload);
+    if (job.terminal) clearWorkflow();
     renderJob(job);
     if (job.terminal) {
       await refreshAfterTerminal(job);
@@ -588,7 +599,7 @@ folderInput.addEventListener("input", () => {
 });
 
 folderInput.addEventListener("blur", () => {
-  if (folderPath() && pathKey(folderPath()) !== state.lastRefreshedFolder) runRefresh();
+  if (!state.busy && folderPath() && pathKey(folderPath()) !== state.lastRefreshedFolder) runRefresh();
 });
 
 folderInput.addEventListener("keydown", (event) => {
@@ -634,12 +645,12 @@ async function initialize() {
     folderInput.value = String(job.folder);
   }
   renderJob(job);
-  if (folderPath() && !await refreshWorkflow({silent: true, preserveStatus: true})) return;
   if (!job.terminal) {
     listenJob(job.job_id, job.latest_event_id);
   } else {
     state.refreshedTerminalJobId = String(job.job_id);
   }
+  if (folderPath()) await runRefresh({silent: true, preserveStatus: true});
 }
 
 try {

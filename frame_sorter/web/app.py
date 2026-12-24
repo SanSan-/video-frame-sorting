@@ -26,7 +26,7 @@ from pydantic import BaseModel, BeforeValidator
 
 from frame_sorter import __version__
 from frame_sorter.exceptions import ValidationError
-from frame_sorter.io_utils import PlanExpectation, output_name_occupied, resolve_output_name
+from frame_sorter.io_utils import PlanExpectation, expand_user_path, output_name_occupied, resolve_output_name
 from frame_sorter.logging_utils import WEB_RUNTIME_LOGGING_ENV, setup_web_logging
 from frame_sorter.web.job_store import (
     DEFAULT_MAX_JOBS as MAX_JOBS,
@@ -447,7 +447,7 @@ def _start_job(
         if _job_store is None:
             worker.start()
         else:
-            _job_store.save(_job_snapshot(task), recorded, before_commit=worker.start)
+            _job_store.save(_job_record(task), recorded, before_commit=worker.start)
         _prune_jobs_locked()
         _jobs[job_id] = task
         _job_conditions[job_id] = threading.Condition(_state_lock)
@@ -721,15 +721,21 @@ def _append_log(job_id: str, message: str) -> None:
         logger.info("Задача %s: %s", job_id, message)
 
 
-def _job_snapshot(task: Mapping[str, Any]) -> dict[str, Any]:
+def _job_record(task: Mapping[str, Any]) -> dict[str, Any]:
+    """Копирует состояние выполнения без повторной проверки каталога."""
     snapshot = {
         key: value
         for key, value in task.items()
-        if key not in {"events"}
+        if key not in {"events", "rebuild_ready"}
     }
     snapshot["logs"] = list(task["logs"])
     snapshot["diagnostics"] = [dict(item) for item in task.get("diagnostics", [])]
     snapshot["result"] = dict(task["result"]) if isinstance(task.get("result"), Mapping) else task.get("result")
+    return snapshot
+
+
+def _job_snapshot(task: Mapping[str, Any]) -> dict[str, Any]:
+    snapshot = _job_record(task)
     snapshot["rebuild_ready"] = (
         False
         if bool(task.get("active"))
@@ -739,7 +745,6 @@ def _job_snapshot(task: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _job_summary(task: Mapping[str, Any]) -> dict[str, Any]:
-    snapshot = _job_snapshot(task)
     keys = (
         "job_id",
         "kind",
@@ -754,7 +759,7 @@ def _job_summary(task: Mapping[str, Any]) -> dict[str, Any]:
         "completed_at",
         "latest_event_id",
     )
-    return {key: snapshot.get(key) for key in keys}
+    return {key: task.get(key) for key in keys}
 
 
 def _job_event(task: Mapping[str, Any], *, event_type: str = "job") -> dict[str, Any]:
@@ -798,7 +803,7 @@ def _record_events_locked(
     store = _job_store
     if store is not None:
         try:
-            store.save(_job_snapshot(task), recorded)
+            store.save(_job_record(task), recorded)
         except Exception as exc:
             task["persistence_error"] = str(exc) or exc.__class__.__name__
             logger.exception(
@@ -1030,12 +1035,19 @@ def _result_dict(result: Any) -> dict[str, Any]:
     return {key: str(value) if isinstance(value, Path) else value for key, value in payload.items()}
 
 
+def _request_path(raw: str) -> Path:
+    try:
+        return expand_user_path(raw)
+    except ValidationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _folder_from(payload: FolderRequest) -> Path:
     raw = (payload.folder or payload.directory or "").strip()
     if not raw:
         raise HTTPException(400, "Выберите каталог с кадрами.")
     try:
-        folder = Path(raw).expanduser().resolve(strict=True)
+        folder = _request_path(raw).resolve(strict=True)
     except OSError as exc:
         raise HTTPException(400, f"Каталог не найден: {raw}") from exc
     if not folder.is_dir():
@@ -1044,14 +1056,15 @@ def _folder_from(payload: FolderRequest) -> Path:
 
 
 def _optional_path(raw: str | None) -> Path | None:
-    return Path(raw).expanduser().resolve(strict=False) if raw and raw.strip() else None
+    # Проверка назначения анализа должна видеть ссылки и служебные компоненты пути.
+    return _request_path(raw).absolute() if raw and raw.strip() else None
 
 
 def _optional_source_video(raw: str | None) -> Path | None:
     if not raw or not raw.strip():
         return None
     try:
-        path = Path(raw).expanduser().resolve(strict=True)
+        path = _request_path(raw).resolve(strict=True)
     except OSError as exc:
         raise HTTPException(400, f"Исходный MP4 не найден: {raw}") from exc
     if not path.is_file() or path.suffix.casefold() != ".mp4":
@@ -1064,7 +1077,7 @@ def _optional_output_video(raw: str | None) -> Path | None:
         return None
     if "\x00" in raw:
         raise HTTPException(400, "Путь результата содержит нулевой символ.")
-    path = resolve_output_name(Path(raw).expanduser())
+    path = resolve_output_name(_request_path(raw))
     if path.suffix.casefold() != ".mp4":
         raise HTTPException(400, "Выходной файл должен иметь расширение .mp4.")
     if not path.parent.is_dir():
@@ -1076,8 +1089,8 @@ def _picker_initial_directory(raw: str | None) -> Path | None:
     if not raw or not raw.strip():
         return None
     try:
-        path = Path(raw).expanduser().resolve(strict=True)
-    except OSError:
+        path = expand_user_path(raw).resolve(strict=True)
+    except (OSError, ValidationError):
         return None
     return path if path.is_dir() else path.parent
 
@@ -1116,7 +1129,9 @@ def _authority(value: str, scheme: str, allow_testserver: bool) -> tuple[str, st
         if parsed.path or parsed.query or parsed.fragment:
             return None
         host = _loopback(parsed.hostname or "", allow_testserver)
-        port = parsed.port or (443 if scheme == "https" else 80)
+        port = parsed.port
+        if port is None:
+            port = 443 if scheme == "https" else 80
     except ValueError:
         return None
     return (scheme, host, port) if host is not None else None

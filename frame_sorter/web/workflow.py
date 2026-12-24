@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +14,7 @@ from frame_sorter.io_utils import (
     TransactionRevision,
     completed_transactions,
     metadata_path_for,
+    read_artifact_json,
 )
 from frame_sorter.renamer import check_sort_candidate, check_undo_candidate, transaction_kind
 
@@ -81,7 +81,7 @@ def _classify_artifacts(
     bool,
 ]:
     plan = _inspect_pair(root, root / PLAN_CSV_NAME, PLAN_ARTIFACT_LABEL, warnings)
-    transaction, blocked = _transaction_state(root, warnings)
+    transaction, blocked = _transaction_state(root, warnings, plan)
     plan_is_newer = (
         plan is not None
         and transaction is not None
@@ -450,8 +450,8 @@ def _diagnose_metadata(
     warnings: list[str],
 ) -> dict[str, Any] | None:
     try:
-        value = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        value = read_artifact_json(metadata_path)
+    except (OSError, ValueError, RecursionError) as exc:
         warnings.append(
             f"Метаданные {metadata_path.name} будут проверены при запуске: {exc}"
         )
@@ -473,12 +473,14 @@ def _diagnose_metadata(
 def _transaction_state(
     root: Path,
     warnings: list[str],
+    plan: _ArtifactCandidate | None = None,
 ) -> tuple[_TransactionRecord | None, bool]:
     try:
         latest = max(completed_transactions(root), key=lambda item: item[0].order_key, default=None)
         if latest is None:
             return None, False
-        record = _parse_completed_transaction(root, *latest, warnings)
+        superseded = plan is not None and plan.base_transaction_id == latest[0].transaction_id
+        record = _parse_completed_transaction(root, *latest, warnings, superseded=superseded)
         return record, record is None
     except TransactionError as exc:
         warnings.append(str(exc))
@@ -490,6 +492,8 @@ def _parse_completed_transaction(
     revision: TransactionRevision,
     value: dict[str, Any],
     warnings: list[str],
+    *,
+    superseded: bool,
 ) -> _TransactionRecord | None:
     journal_path = revision.journal_path
     if not _same_path(value.get("folder"), root):
@@ -499,16 +503,22 @@ def _parse_completed_transaction(
         return None
     try:
         source = value.get("csv_path")
-        if not isinstance(source, str) or not Path(source).is_absolute() or Path(source).suffix.lower() != ".csv":
+        if (
+            not isinstance(source, str)
+            or "\x00" in source
+            or not Path(source).is_absolute()
+            or Path(source).suffix.lower() != ".csv"
+        ):
             raise WorkflowArtifactError("ожидался абсолютный путь исходного CSV")
         undo_csv_path = _record_csv_path(root, value.get("undo_csv_path"))
-    except WorkflowArtifactError as exc:
+    except (OSError, ValueError) as exc:
         warnings.append(
             f"Журнал {journal_path.name} содержит небезопасный путь: {exc}"
         )
         return None
-    kind = transaction_kind(root, value)
-    if kind is None:
+    # После повторного анализа доступен только новый план. Историю проверим при выборе отмены.
+    kind = None if superseded else transaction_kind(root, value)
+    if not superseded and kind is None:
         warnings.append("Не удалось установить вид операции по неполной истории.")
     return _TransactionRecord(kind, revision, undo_csv_path, value)
 
@@ -530,7 +540,7 @@ def _same_path(value: Any, expected: Path) -> bool:
         return False
     try:
         resolved = Path(value).expanduser().resolve(strict=False)
-    except OSError:
+    except (OSError, ValueError):
         return False
     return os.path.normcase(str(resolved)) == os.path.normcase(str(expected))
 

@@ -191,6 +191,7 @@ def test_rebuild_uses_natural_order_and_publishes_verified_mp4(
     assert "duration 0.049" in manifest
     assert "duration 0.038" in manifest
     assert manifest.count("option framerate 90000") == 4
+    assert manifest.count("option pattern_type none") == 4
     assert manifest_path is not None and not manifest_path.exists()
     assert temporary_output is not None and not temporary_output.exists()
     ffmpeg_command = next(command for command, _kwargs in calls if "-bsf:v" in command)
@@ -1379,6 +1380,16 @@ def test_copied_audio_checks_each_presentation_time(
     output = _copied_audio_payload()
     output["frames"][frame]["pts_time"] = pts
     _assert_copied_audio_rejected(tmp_path, monkeypatch, source, output, "аудиокадр")
+
+
+def test_copied_audio_rejects_shift_hidden_by_rounded_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _copied_audio_payload(time_base="1/1000000")
+    output = _copied_audio_payload(time_base="1/90000")
+    source["frames"][2].update(pts=64_011, pts_time="0.064011")
+    output["frames"][2].update(pts=5851, pts_time="0.065011")
+    _assert_copied_audio_rejected(tmp_path, monkeypatch, source, output, "аудиокадра 1")
 
 
 def test_copied_audio_preserves_initial_offset(

@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import ntpath
 import os
 import re
 import tempfile
+import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
+
+from PIL import Image
 
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.models import FrameEntry, FrameSequence
@@ -19,6 +24,7 @@ FRAME_NAME_RE = re.compile(
     r"^(?P<prefix>.+_)(?P<index>\d+)(?P<extension>\.jpe?g)$",
     re.IGNORECASE,
 )
+UNDO_VERSION = "undo-v1"
 STATE_DIRECTORY_NAME = ".frame-sort-state"
 SUPPORTED_EXTENSIONS = frozenset({".jpg", ".jpeg"})
 _NATURAL_PART_RE = re.compile(r"(\d+)")
@@ -67,10 +73,18 @@ def validate_frames_directory(folder: str | Path) -> FrameSequence:
     )
 
 
+def expand_user_path(value: str | Path) -> Path:
+    """Раскрывает домашний каталог и объясняет отказ при недоступном профиле."""
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as exc:
+        raise ValidationError(f"Не удалось определить домашний каталог для пути: {value}") from exc
+
+
 def _resolve_frames_root(folder: str | Path) -> Path:
     """Разрешает и проверяет путь к каталогу кадров."""
     try:
-        root = Path(folder).expanduser().resolve(strict=True)
+        root = expand_user_path(folder).resolve(strict=True)
     except OSError as exc:
         raise ValidationError(f"Каталог не найден: {folder}") from exc
     if not root.is_dir():
@@ -159,6 +173,18 @@ def natural_name_key(name: str) -> tuple[tuple[tuple[int, object, int], ...], st
     return tuple(parts), name.casefold()
 
 
+def safe_jpeg_name(name: object) -> bool:
+    """Проверяет компонент пути Windows, в том числе предел в 255 единиц UTF-16."""
+    if not isinstance(name, str) or ntpath.isreserved(name):
+        return False
+    path = Path(name)
+    try:
+        length = len(name.encode("utf-16-le")) // 2
+    except UnicodeError:
+        return False
+    return path.name == name and length <= 255 and path.suffix.casefold() in SUPPORTED_EXTENSIONS
+
+
 def _build_target_names(paths: list[Path]) -> tuple[tuple[str, ...], str]:
     """Сохраняет привычный числовой шаблон либо создаёт нейтральные имена."""
     matches = [FRAME_NAME_RE.fullmatch(path.name) for path in paths]
@@ -208,7 +234,18 @@ def frame_snapshot(
 
 def frame_content_hashes(sequence: FrameSequence) -> dict[str, str]:
     """Считает SHA-256 содержимого каждого JPEG для проверки перед записью."""
-    return {frame.name: file_sha256(frame.path) for frame in sequence.frames}
+    hashes = {}
+    for frame in sequence.frames:
+        try:
+            with frame.path.open("rb") as stream:
+                with Image.open(stream, formats=("JPEG",)) as image:
+                    if image.format != "JPEG":
+                        raise ValidationError(f"Ожидался формат JPEG: {frame.name}")
+                stream.seek(0)
+                hashes[frame.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+            raise ValidationError(f"Не удалось проверить JPEG {frame.name}: {exc}") from exc
+    return hashes
 
 
 def snapshot_digest(snapshot: Iterable[dict[str, Any]]) -> str:
@@ -228,38 +265,61 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+class _StagedFile(io.FileIO):
+    """Создаёт временный файл обратной пары и регистрирует до передачи вызывающему коду."""
+
+    def __init__(
+        self, temporary: Path, destination: Path, on_stage: Callable[[Path, Path, int], None],
+    ) -> None:
+        try:
+            self._create(temporary)
+            on_stage(temporary, destination, self.fileno())
+        except (Exception, KeyboardInterrupt):
+            if not self.closed:
+                # Повторная регистрация идемпотентна. Занятое имя не открывалось.
+                with self:
+                    on_stage(temporary, destination, self.fileno())
+            raise
+
+    def _create(self, temporary: Path) -> None:
+        super().__init__(temporary, "x")
+
+
+def _write_text(descriptor: int, text: str) -> None:
+    with os.fdopen(descriptor, "w", encoding="utf-8", newline="", closefd=False) as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(descriptor)
+
+
 def atomic_write_text(
     path: Path, text: str, *, on_stage: Callable[[Path, Path, int], None] | None = None
 ) -> None:
     """Атомарно записывает UTF-8 без BOM в каталог назначения."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    temporary = Path(temporary_name)
-    try:
-        try:
-            if on_stage is not None:
-                on_stage(temporary, path, descriptor)
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="", closefd=False) as stream:
-                stream.write(text)
-                stream.flush()
-                os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        if on_stage is None:
-            os.replace(temporary, path)
-        elif os.name == "nt":
+    if on_stage is not None:
+        # После регистрации уборкой управляет откат с проверкой идентификатора.
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        with _StagedFile(temporary, path, on_stage) as staged:
+            _write_text(staged.fileno(), text)
+        if os.name == "nt":
             os.rename(temporary, path)
         else:
-            # В POSIX только создание новой ссылки гарантирует отказ при занятом имени.
             os.link(temporary, path)
             temporary.unlink()
+        return
+
+    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
+    try:
+        try:
+            _write_text(descriptor, text)
+        finally:
+            os.close(descriptor)
+        os.replace(temporary, path)
     except (Exception, KeyboardInterrupt):
-        # После регистрации уборкой управляет откат с проверкой идентификатора.
-        if on_stage is None:
-            with suppress(OSError):
-                temporary.unlink(missing_ok=True)
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
         raise
 
 
@@ -275,13 +335,23 @@ def metadata_path_for(csv_path: Path) -> Path:
     return csv_path.with_suffix(".meta.json")
 
 
+def read_artifact_json(path: Path) -> Any:
+    """Читает JSON и отклоняет непарные суррогаты, которые декодер допускает в строках."""
+    text = path.read_text(encoding="utf-8")
+    data = json.loads(text)
+    if re.search(r"\\u[dD][89a-fA-F]", text):
+        # Экранированные пары разрешены. Проверяем уже декодированное значение.
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    return data
+
+
 def completed_transactions(folder: Path) -> Iterator[tuple[TransactionRevision, dict[str, Any]]]:
     """Читает журналы и блокирует работу до восстановления незавершённых транзакций."""
     state_dir = folder / STATE_DIRECTORY_NAME
     for journal in state_dir.glob("transaction-*.json"):
         try:
-            data = json.loads(journal.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            data = read_artifact_json(journal)
+        except (OSError, ValueError, RecursionError) as exc:
             raise TransactionError(
                 f"Не удалось проверить журнал транзакции {journal}: {exc}"
             ) from exc
@@ -327,13 +397,16 @@ __all__ = [
     "atomic_write_json",
     "atomic_write_text",
     "completed_transactions",
+    "expand_user_path",
     "file_sha256",
     "frame_content_hashes",
     "frame_snapshot",
     "metadata_path_for",
     "natural_name_key",
     "output_name_occupied",
+    "read_artifact_json",
     "resolve_output_name",
+    "safe_jpeg_name",
     "snapshot_digest",
     "validate_frames_directory",
 ]

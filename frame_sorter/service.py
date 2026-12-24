@@ -85,7 +85,11 @@ def _coerce_settings(
     if isinstance(settings, AnalysisSettings):
         return settings
     try:
-        return AnalysisSettings(**dict(settings))
+        values = dict(settings)
+        lags = values.get("strict_return_lags")
+        if isinstance(lags, list):
+            values["strict_return_lags"] = tuple(lags)
+        return AnalysisSettings(**values)
     except (TypeError, ValueError) as exc:
         raise ValidationError(f"Некорректные настройки анализа: {exc}") from exc
 

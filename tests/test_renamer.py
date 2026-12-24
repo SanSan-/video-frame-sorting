@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from frame_sorter import renamer
+from frame_sorter import io_utils, renamer
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.service import analyze_folder, apply_rename, preview_rename
 from tests.conftest import content_hashes
@@ -166,6 +166,63 @@ def test_undo_plan_rejects_inconsistent_metadata(
         operation(frame_directory, result.undo_csv_path)
 
     assert _rename_files(frame_directory) == before
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+@pytest.mark.parametrize("damage", ["id", "targets", "missing", "superseded", "entries"])
+def test_undo_verifies_latest_journal(
+    frame_directory: Path, operation, damage: str
+) -> None:
+    folder = frame_directory
+    result = apply_rename(folder, analyze_folder(folder).csv_path)
+    undo = result.undo_csv_path
+    preview_rename(folder, undo)
+    if damage == "missing":
+        result.journal_path.unlink()
+    elif damage == "superseded":
+        snapshot = content_hashes(folder)
+        apply_rename(folder, undo)
+        apply_rename(folder, analyze_folder(folder).csv_path)
+        assert content_hashes(folder) == snapshot
+    elif damage == "entries":
+        journal = json.loads(result.journal_path.read_text(encoding="utf-8"))
+        journal["entries_sha256"] = "0" * 64
+        renamer.atomic_write_json(result.journal_path, journal)
+    else:
+        path = renamer.metadata_path_for(undo)
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        if damage == "id":
+            metadata["plan_id"] = "other"
+        else:
+            names = metadata["target_names"]
+            names[0], names[1] = names[1], names[0]
+        renamer.atomic_write_json(path, metadata)
+    before = _rename_files(folder)
+    with pytest.raises(ValidationError):
+        operation(folder, undo)
+    assert _rename_files(folder) == before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_moved_undo_preserves_binding(frame_directory: Path, tmp_path: Path, legacy: bool) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    result = apply_rename(folder, analyze_folder(folder).csv_path)
+    if legacy:
+        data = json.loads(result.journal_path.read_text(encoding="utf-8"))
+        del data["kind"], data["undo_plan_id"], data["generation"]
+        renamer.atomic_write_json(result.journal_path, data)
+    restore = tmp_path / "restore.csv"
+    result.undo_csv_path.rename(restore)
+    renamer.metadata_path_for(result.undo_csv_path).rename(renamer.metadata_path_for(restore))
+    assert preview_rename(folder, restore).rename_count == result.renamed_count
+    restored = apply_rename(folder, restore)
+    assert content_hashes(folder) == original
+    preview_rename(folder, restored.undo_csv_path)
+    before = _rename_files(folder)
+    with pytest.raises(ValidationError):
+        apply_rename(folder, restored.undo_csv_path)
+    assert _rename_files(folder) == before
 
 
 def _rename_files(folder: Path) -> dict[Path, str]:
@@ -978,7 +1035,7 @@ def test_recovery_rejects_consistent_count_with_wrong_moves(
 
 @pytest.mark.parametrize("part", ["csv", "meta.json"])
 @pytest.mark.parametrize("blocked", [False, True])
-@pytest.mark.parametrize("stage", ["descriptor", "path", "write"])
+@pytest.mark.parametrize("stage", ["creation", "registration", "descriptor", "path", "write"])
 def test_interrupted_undo_write_cleans_only_owned_files(
     frame_directory: Path, monkeypatch: pytest.MonkeyPatch, part: str, blocked: bool, stage: str
 ) -> None:
@@ -1001,6 +1058,16 @@ def test_interrupted_undo_write_cleans_only_owned_files(
             return stat(descriptor)
         return sync(descriptor)
 
+    write_undo_plan = renamer._write_undo_plan
+
+    def interrupt_registration(*args, on_stage, **kwargs):
+        def register(source, target, descriptor):
+            if temporary is None and source.match(f".frame-sort-undo-*.{part}.*.tmp"):
+                interrupt(descriptor)
+            on_stage(source, target, descriptor)
+
+        return write_undo_plan(*args, on_stage=register, **kwargs)
+
     def interrupt_stage(file):
         if temporary is None and file.match(f".frame-sort-undo-*.{part}.*.tmp"):
             with file.open("rb") as stream:
@@ -1013,7 +1080,18 @@ def test_interrupted_undo_write_cleans_only_owned_files(
         unlink(path, **options)
 
     with monkeypatch.context() as patch:
-        if stage == "descriptor":
+        if stage == "creation":
+            create = io_utils._StagedFile._create
+
+            def create_interrupted(stream, path):
+                create(stream, path)
+                if path.match(f".frame-sort-undo-*.{part}.*.tmp"):
+                    interrupt(stream.fileno())
+
+            patch.setattr(io_utils._StagedFile, "_create", create_interrupted)
+        elif stage == "registration":
+            patch.setattr(renamer, "_write_undo_plan", interrupt_registration)
+        elif stage == "descriptor":
             patch.setattr(os, "fstat", interrupt)
         elif stage == "path":
             patch.setattr(renamer, "_file_identity", interrupt_stage)
@@ -1048,8 +1126,6 @@ def test_undo_publication_preserves_competing_csv(
 ) -> None:
     from unittest.mock import Mock
 
-    from frame_sorter import io_utils
-
     plan = analyze_folder(frame_directory)
     before = content_hashes(frame_directory)
     system = Mock(wraps=os)
@@ -1069,3 +1145,11 @@ def test_undo_publication_preserves_competing_csv(
     (foreign,) = frame_directory.glob("frame-sort-undo-*")
     assert foreign.read_bytes() == b"other"
     assert not list(frame_directory.glob(".frame-sort-undo-*.tmp"))
+
+
+def test_occupied_undo_stage_is_never_registered(tmp_path: Path) -> None:
+    path = tmp_path / "foreign.tmp"
+    path.write_bytes(b"foreign")
+    with pytest.raises(FileExistsError):
+        io_utils._StagedFile(path, tmp_path / "undo.csv", lambda *_: pytest.fail("Чужой файл"))
+    assert path.read_bytes() == b"foreign"

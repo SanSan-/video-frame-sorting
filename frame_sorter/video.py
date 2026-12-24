@@ -10,16 +10,22 @@ import shutil
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field as dataclass_field
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from fractions import Fraction
 from functools import cached_property
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from frame_sorter.exceptions import FrameSorterError, ValidationError
-from frame_sorter.io_utils import output_name_occupied, resolve_output_name, validate_frames_directory
+from frame_sorter.io_utils import (
+    expand_user_path,
+    output_name_occupied,
+    resolve_output_name,
+    validate_frames_directory,
+)
 
 FFPROBE_TIMEOUT_SECONDS = 10 * 60
 FFMPEG_TIMEOUT_SECONDS = 4 * 60 * 60
@@ -102,7 +108,7 @@ class _AudioTimestampRepair:
 class _FrameTiming:
     """Нормализованные метки времени и длительности кадров."""
 
-    normalized_pts: tuple[Decimal, ...]
+    normalized_pts: tuple[Fraction, ...]
     durations: tuple[Decimal | Fraction, ...]
 
     @cached_property
@@ -112,10 +118,7 @@ class _FrameTiming:
 
     @property
     def last_duration_seconds(self) -> Decimal:
-        duration = self.durations[-1]
-        if isinstance(duration, Fraction):
-            return Decimal(duration.numerator) / duration.denominator
-        return duration
+        return _seconds(self.durations[-1])
 
     @property
     def encoded_last_duration(self) -> Decimal:
@@ -123,7 +126,7 @@ class _FrameTiming:
 
     @property
     def total_duration(self) -> Decimal:
-        return self.normalized_pts[-1] + self.last_duration_seconds
+        return _seconds(self.normalized_pts[-1]) + self.last_duration_seconds
 
 
 def rebuild_video(
@@ -187,15 +190,16 @@ def rebuild_video(
         ),
     )
 
-    manifest_path: Path | None = None
-    temporary_output: Path | None = None
+    manifest: _TemporaryFile | None = None
+    temporary: _TemporaryFile | None = None
+    failure: FrameSorterError | None = None
     try:
-        manifest_path = _write_concat_manifest(
+        manifest = _write_concat_manifest(
             output.parent,
             tuple(frame.path for frame in sequence.frames),
             source_timing.durations,
         )
-        temporary_output = _reserve_temporary_output(output)
+        temporary = _reserve_temporary_output(output)
         _emit(
             emit_event,
             phase="rebuilding",
@@ -203,69 +207,73 @@ def rebuild_video(
             total=frame_count,
             message="FFmpeg пересобирает видео во временный файл.",
         )
-        _run_ffmpeg(
-            ffmpeg,
-            manifest_path,
-            source,
-            temporary_output,
-            source_timing,
-            source_duration,
-            audio_timestamp_repair,
-            audio_stream_index,
-        )
-        _emit(
-            emit_event,
-            phase="verifying_video",
-            processed=0,
-            total=frame_count,
-            message="Созданное видео проверяется перед публикацией.",
-        )
-        output_probe = _probe_media(temporary_output, ffprobe)
-        output_timing = _frame_timing(
-            output_probe,
-            expected_count=frame_count,
-            output=True,
-        )
-        output_duration = output_probe.reported_duration
-        if output_duration is None:
-            output_duration = output_timing.total_duration
-        _emit(
-            emit_event,
-            type="media_probe",
-            role="output",
-            phase="verifying_video",
-            processed=frame_count,
-            total=frame_count,
-            frame_count=len(output_probe.video_frames),
-            audio_stream_count=output_probe.audio_stream_count,
-            container_duration_seconds=_decimal_text(output_duration),
-            video_timeline_duration_seconds=_decimal_text(output_timing.total_duration),
-            message=(
-                f"Новый MP4: кадров {len(output_probe.video_frames)}, видеоряд "
-                f"{_decimal_text(output_timing.total_duration)} с, контейнер "
-                f"{_decimal_text(output_duration)} с, аудиопотоков "
-                f"{output_probe.audio_stream_count}."
-            ),
-        )
-        _verify_rebuilt_video(
-            source_probe=source_probe,
-            source_timing=source_timing,
-            source_duration=selected_duration,
-            source_has_audio=source_has_audio,
-            audio_timestamps_repaired=audio_timestamp_repair is not None,
-            output_probe=output_probe,
-            output_timing=output_timing,
-            output_duration=output_duration,
-        )
-        if audio_timestamp_repair is not None:
-            _verify_repaired_aac(
-                temporary_output, ffprobe, audio_timestamp_repair, len(source_probe.audio_frames),
+        with manifest.protect(), temporary.protect(writable=True):
+            _run_ffmpeg(
+                ffmpeg,
+                manifest.path,
+                source,
+                temporary.path,
+                source_timing,
+                source_duration,
+                audio_timestamp_repair,
+                audio_stream_index,
             )
-        _publish_video(temporary_output, output)
-        temporary_output = None
+        with _publish_video(temporary, output):
+            _emit(
+                emit_event,
+                phase="verifying_video",
+                processed=0,
+                total=frame_count,
+                message="Созданное видео проверяется перед публикацией.",
+            )
+            output_probe = _probe_media(temporary.path, ffprobe)
+            output_timing = _frame_timing(
+                output_probe,
+                expected_count=frame_count,
+                output=True,
+            )
+            output_duration = output_probe.reported_duration
+            if output_duration is None:
+                output_duration = output_timing.total_duration
+            _emit(
+                emit_event,
+                type="media_probe",
+                role="output",
+                phase="verifying_video",
+                processed=frame_count,
+                total=frame_count,
+                frame_count=len(output_probe.video_frames),
+                audio_stream_count=output_probe.audio_stream_count,
+                container_duration_seconds=_decimal_text(output_duration),
+                video_timeline_duration_seconds=_decimal_text(output_timing.total_duration),
+                message=(
+                    f"Новый MP4: кадров {len(output_probe.video_frames)}, видеоряд "
+                    f"{_decimal_text(output_timing.total_duration)} с, контейнер "
+                    f"{_decimal_text(output_duration)} с, аудиопотоков "
+                    f"{output_probe.audio_stream_count}."
+                ),
+            )
+            _verify_rebuilt_video(
+                source_probe=source_probe,
+                source_timing=source_timing,
+                source_duration=selected_duration,
+                source_has_audio=source_has_audio,
+                audio_timestamps_repaired=audio_timestamp_repair is not None,
+                output_probe=output_probe,
+                output_timing=output_timing,
+                output_duration=output_duration,
+            )
+            if audio_timestamp_repair is not None:
+                _verify_repaired_aac(
+                    temporary.path, ffprobe, audio_timestamp_repair, len(source_probe.audio_frames),
+                )
+        temporary = None
+    except FrameSorterError as exc:
+        failure = exc
+        raise
     finally:
-        _remove_temporary_file(manifest_path)
-        _remove_temporary_file(temporary_output)
+        _remove_temporary_file(manifest, failure)
+        _remove_temporary_file(temporary, failure)
 
     _emit(
         emit_event,
@@ -287,27 +295,86 @@ def rebuild_video(
     )
 
 
-def _publish_video(temporary: Path, output: Path) -> None:
-    conflict = f"Итоговый файл появился во время пересборки и не будет перезаписан: {output}"
-    if output_name_occupied(output):
-        raise VideoRebuildError(conflict)
+@dataclass(frozen=True)
+class _TemporaryFile:
+    """Принадлежность пути определяется файлом, который был открыт при создании."""
+
+    path: Path
+    owner: os.stat_result
+
+    def check_owner(self, descriptor: int | None = None) -> os.stat_result:
+        current = self.path.lstat() if descriptor is None else os.fstat(descriptor)
+        if not os.path.samestat(self.owner, current):
+            raise VideoRebuildError(f"Временный файл подменён: {self.path}")
+        return current
+
+    @contextmanager
+    def protect(self, *, writable: bool = False) -> Iterator[os.stat_result]:
+        """В Windows запрещает удаление, а на этапе проверки ещё и запись."""
+        with ExitStack() as stack:
+            try:
+                if os.name == "nt":
+                    stack.enter_context(_windows_file(self.path, writable=writable))
+                current = self.check_owner()
+            except OSError as exc:
+                raise VideoRebuildError(f"Не удалось защитить временный файл: {self.path}") from exc
+            yield current
+
+
+@contextmanager
+def _windows_file(path: Path, *, writable: bool = False, delete: bool = False) -> Iterator[int]:
+    """Открывает саму запись без перехода по ссылке и исключает её подмену."""
+    import _winapi
+    import msvcrt
+
+    # FILE_SHARE_READ и, пока FFmpeg пишет в MP4, FILE_SHARE_WRITE. FILE_SHARE_DELETE запрещён.
+    sharing = 1 | 2 if writable else 1
+    delete_access = 0x00010000
+    open_reparse_point = 0x00200000
+    access = _winapi.GENERIC_READ | (delete_access if delete else 0)
+    handle = _winapi.CreateFile(
+        str(path), access, sharing, 0, _winapi.OPEN_EXISTING, open_reparse_point, 0,
+    )
     try:
-        # В Windows rename отказывает при занятом имени. На POSIX это гарантирует link.
-        if os.name == "nt":
-            os.rename(temporary, output)
-        else:
-            os.link(temporary, output)
-            _remove_temporary_file(temporary)
-    except FileExistsError as exc:
-        raise VideoRebuildError(conflict) from exc
-    except OSError as exc:
-        raise VideoRebuildError(
-            f"Не удалось опубликовать проверенное видео: {output}"
-        ) from exc
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
+    # После передачи владения в библиотеку C достаточно закрыть файловый дескриптор.
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _publish_video(temporary: _TemporaryFile, output: Path) -> Iterator[None]:
+    """Сохраняет защиту проверяемого файла до атомарного занятия выходного имени."""
+    conflict = f"Итоговый файл появился во время пересборки и не будет перезаписан: {output}"
+    with temporary.protect() as checked:
+        yield
+        if output_name_occupied(output):
+            raise VideoRebuildError(conflict)
+        try:
+            current = temporary.check_owner()
+            if (
+                current.st_size != checked.st_size
+                or current.st_mtime_ns != checked.st_mtime_ns
+                or current.st_ctime_ns != checked.st_ctime_ns
+            ):
+                raise VideoRebuildError(f"Временный MP4 изменился при проверке: {temporary.path}")
+            os.link(temporary.path, output)
+        except FileExistsError as exc:
+            raise VideoRebuildError(conflict) from exc
+        except OSError as exc:
+            raise VideoRebuildError(
+                f"Не удалось опубликовать проверенное видео: {output}"
+            ) from exc
+    _remove_temporary_file(temporary)
 
 
 def _resolve_original_video(folder: Path, value: str | Path | None) -> Path:
-    candidate = folder.parent / f"{folder.name}.mp4" if value is None else Path(value).expanduser()
+    candidate = folder.parent / f"{folder.name}.mp4" if value is None else expand_user_path(value)
     try:
         path = candidate.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
@@ -325,7 +392,7 @@ def _resolve_output_video(
     candidate = (
         folder.parent / f"{folder.name}_sorted.mp4"
         if value is None
-        else Path(value).expanduser()
+        else expand_user_path(value)
     )
     output = resolve_output_name(candidate)
     if output.suffix.casefold() != ".mp4":
@@ -356,7 +423,7 @@ def _probe_json(command: list[str]) -> dict[str, Any]:
     completed = _run_command(command, timeout=FFPROBE_TIMEOUT_SECONDS, operation="ffprobe")
     try:
         payload = json.loads(completed.stdout)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise VideoRebuildError("ffprobe вернул некорректный JSON.") from exc
     if not isinstance(payload, dict):
         raise VideoRebuildError("ffprobe вернул JSON неподдерживаемого вида.")
@@ -407,9 +474,9 @@ def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _Med
         "json",
         "-show_entries",
         (
-            "stream=index,codec_type,codec_name,has_b_frames,sample_rate,nb_frames,duration,"
+            "stream=index,codec_type,codec_name,has_b_frames,sample_rate,nb_frames,duration,duration_ts,"
             "start_time,time_base,avg_frame_rate,"
-            "r_frame_rate:frame=media_type,stream_index,pict_type,pts_time,"
+            "r_frame_rate:frame=media_type,stream_index,pict_type,pts,pts_time,"
             "best_effort_timestamp_time,pkt_duration_time,duration_time,duration,pkt_duration,"
             "nb_samples:format=duration,start_time,format_name"
             ":format_tags:stream_tags=language,handler_name"
@@ -567,30 +634,29 @@ def _selected_output_duration(
         return max(timing.total_duration, audio_duration)
     audio_start = _finite_decimal(probe.audio_stream.get("start_time"))
     audio_start = probe.start_time if audio_start is None else audio_start
-    duration = _positive_decimal(probe.audio_stream.get("duration"))
+    duration = _media_duration(probe.audio_stream)
     if duration is not None:
-        audio_end = audio_start + duration
+        audio_end = audio_start + _seconds(duration)
     elif probe.audio_frames:
         last_frame = probe.audio_frames[-1]
         last_duration = _audio_frame_duration(last_frame, probe.audio_stream)
         if last_duration is None:
             raise VideoRebuildError("Не удалось определить длительность выбранного аудиопотока.")
-        audio_end = _frame_timestamp(last_frame, len(probe.audio_frames) - 1) + last_duration
+        time_base = _positive_time_base(probe.audio_stream.get("time_base"))
+        timestamp = _frame_timestamp(last_frame, len(probe.audio_frames) - 1, time_base)
+        audio_end = _seconds(timestamp + last_duration)
     else:
         raise VideoRebuildError("Не удалось определить длительность выбранного аудиопотока.")
     return max(timing.total_duration, audio_end - probe.start_time)
 
 
-def _audio_frame_duration(frame: dict[str, Any], stream: dict[str, Any]) -> Decimal | None:
-    duration = (
-        _positive_decimal(frame.get("duration_time"))
-        or _positive_decimal(frame.get("pkt_duration_time"))
-    )
+def _audio_frame_duration(frame: dict[str, Any], stream: dict[str, Any]) -> Fraction | None:
+    duration = _media_duration(stream, frame)
     if duration is not None:
         return duration
     samples = _audio_frame_samples(frame)
-    sample_rate = _positive_decimal(stream.get("sample_rate"))
-    return samples / sample_rate if samples and sample_rate else None
+    sample_rate = _positive_audio_integer(stream.get("sample_rate"))
+    return Fraction(samples, sample_rate) if samples and sample_rate else None
 
 
 def _audio_timestamp_repair(probe: _MediaProbe) -> _AudioTimestampRepair | None:
@@ -603,9 +669,9 @@ def _audio_timestamp_repair(probe: _MediaProbe) -> _AudioTimestampRepair | None:
         or str(stream.get("codec_name") or "").casefold() != "aac"
     ):
         return None
-    duration = _positive_decimal(stream.get("duration")) or probe.reported_duration
-    sample_rate = _optional_integer(stream.get("sample_rate"))
-    if duration is None or sample_rate is None or sample_rate <= 0:
+    duration = _media_duration(stream) or probe.reported_duration
+    sample_rate = _positive_audio_integer(stream.get("sample_rate"))
+    if duration is None or sample_rate is None:
         return None
     samples_per_packet = _audio_frame_samples(frames[0])
     if samples_per_packet is None or any(
@@ -613,19 +679,17 @@ def _audio_timestamp_repair(probe: _MediaProbe) -> _AudioTimestampRepair | None:
     ):
         return None
     try:
-        first_timestamp = _frame_timestamp(frames[0], 0)
-        last_timestamp = _frame_timestamp(frames[-1], len(frames) - 1)
+        time_base = _positive_time_base(stream.get("time_base"))
+        first_timestamp = _frame_timestamp(frames[0], 0, time_base)
+        last_timestamp = _frame_timestamp(frames[-1], len(frames) - 1, time_base)
     except VideoRebuildError:
         return None
-    last_duration = (
-        _positive_decimal(frames[-1].get("duration_time"))
-        or _positive_decimal(frames[-1].get("pkt_duration_time"))
-        or Decimal(samples_per_packet) / Decimal(sample_rate)
-    )
+    last_duration = _media_duration(stream, frames[-1]) or Fraction(samples_per_packet, sample_rate)
+    duration = Fraction(duration)
     timestamp_duration = last_timestamp - first_timestamp + last_duration
-    sample_duration = Decimal(len(frames) * samples_per_packet) / sample_rate
-    sample_tolerance = max(Decimal("0.002"), Decimal(1) / Decimal(sample_rate))
-    timestamp_tolerance = max(Decimal("0.100"), duration * Decimal("0.005"))
+    sample_duration = Fraction(len(frames) * samples_per_packet, sample_rate)
+    sample_tolerance = max(Fraction(2, 1000), Fraction(1, sample_rate))
+    timestamp_tolerance = max(Fraction(1, 10), duration / 200)
     if (
         abs(sample_duration - duration) <= sample_tolerance
         and abs(timestamp_duration - duration) > timestamp_tolerance
@@ -657,10 +721,13 @@ def _frame_timing(
         error_type = VideoRebuildError if output else ValidationError
         raise error_type(message)
 
-    timestamps = tuple(_frame_timestamp(frame, index) for index, frame in enumerate(probe.video_frames))
-    first = timestamps[0]
-    normalized = tuple(value - first for value in timestamps)
-    durations: list[Decimal] = []
+    time_base = _positive_time_base(probe.video_stream.get("time_base"))
+    first = _frame_timestamp(probe.video_frames[0], 0, time_base)
+    normalized = tuple(
+        _frame_timestamp(frame, index, time_base) - first
+        for index, frame in enumerate(probe.video_frames)
+    )
+    durations: list[Fraction] = []
     for index in range(expected_count - 1):
         duration = normalized[index + 1] - normalized[index]
         if duration <= 0:
@@ -672,11 +739,28 @@ def _frame_timing(
     return _FrameTiming(normalized_pts=normalized, durations=(*durations, last))
 
 
-def _frame_timestamp(frame: dict[str, Any], position: int) -> Decimal:
+def _seconds(value: Fraction | Decimal) -> Decimal:
+    if isinstance(value, Fraction):
+        return Decimal(value.numerator) / value.denominator
+    return value
+
+
+def _frame_pts(
+    frame: dict[str, Any], time_base: Fraction | None, *, allow_estimate: bool = False,
+) -> Fraction | None:
+    """При наличии исходных целых PTS не используем округлённые секунды ffprobe."""
+    timestamp = _tick_time(frame.get("pts"), time_base)
+    if timestamp is not None:
+        return timestamp
     timestamp = frame.get("pts_time")
-    if timestamp in (None, "", "N/A"):
+    if allow_estimate and timestamp in (None, "", "N/A"):
         timestamp = frame.get("best_effort_timestamp_time")
     value = _finite_decimal(timestamp)
+    return Fraction(value) if value is not None else None
+
+
+def _frame_timestamp(frame: dict[str, Any], position: int, time_base: Fraction | None) -> Fraction:
+    value = _frame_pts(frame, time_base, allow_estimate=True)
     if value is not None:
         return value
     raise VideoRebuildError(
@@ -694,36 +778,43 @@ def _positive_time_base(value: Any) -> Fraction | None:
     return time_base if time_base > 0 else None
 
 
-def _exact_last_duration(probe: _MediaProbe, *, output: bool) -> Fraction | None:
-    """Сохраняет исходную шкалу до округления, даже если ffprobe сократил секунды до 6 знаков."""
-    time_base = _positive_time_base(probe.video_stream.get("time_base"))
-    if time_base is None:
-        return None
-    for key in ("duration", "pkt_duration"):
-        ticks = probe.video_frames[-1].get(key)
-        if isinstance(ticks, str):
-            ticks = _optional_integer(ticks)
-        if type(ticks) is int and (output or ticks > 0):
-            return ticks * time_base
+def _tick_time(value: Any, time_base: Fraction | None) -> Fraction | None:
+    """Принимает целую метку ffprobe без округления входного числа."""
+    if isinstance(value, str):
+        value = _optional_integer(value)
+    return value * time_base if type(value) is int and time_base is not None else None
+
+
+def _media_duration(
+    stream: dict[str, Any], frame: dict[str, Any] | None = None, *, output: bool = False,
+) -> Fraction | None:
+    """Сначала проверяет точные длительности в шкале потока, затем округлённые секунды."""
+    time_base = _positive_time_base(stream.get("time_base"))
+    data = stream if frame is None else frame
+    tick_keys = ("duration_ts",) if frame is None else ("duration", "pkt_duration")
+    for key in tick_keys:
+        exact = _tick_time(data.get(key), time_base)
+        if exact is not None and (output or exact > 0):
+            return exact
+    second_keys = ("duration",) if frame is None else ("duration_time", "pkt_duration_time")
+    for key in second_keys:
+        seconds = _finite_decimal(data.get(key))
+        if seconds is not None and (output or seconds > 0):
+            return Fraction(seconds)
     return None
 
 
 def _last_frame_duration(
     probe: _MediaProbe,
-    normalized: tuple[Decimal, ...],
-    previous_durations: list[Decimal],
+    normalized: tuple[Fraction, ...],
+    previous_durations: list[Fraction],
     *,
     output: bool,
 ) -> Decimal | Fraction:
-    exact = _exact_last_duration(probe, output=output)
-    if exact is not None:
-        return exact
-    last_frame = probe.video_frames[-1]
-    for key in ("duration_time", "pkt_duration_time"):
-        duration = _finite_decimal(last_frame.get(key))
-        if duration is not None and (output or duration > 0):
-            return duration
-    stream_duration = _finite_decimal(probe.video_stream.get("duration"))
+    duration = _media_duration(probe.video_stream, probe.video_frames[-1], output=output)
+    if duration is not None:
+        return duration
+    stream_duration = _media_duration(probe.video_stream, output=output)
     if stream_duration is not None:
         remainder = stream_duration - normalized[-1]
         if output or remainder > 0:
@@ -742,19 +833,19 @@ def _write_concat_manifest(
     directory: Path,
     frames: tuple[Path, ...],
     durations: tuple[Decimal | Fraction, ...],
-) -> Path:
+) -> _TemporaryFile:
     if len(frames) != len(durations):
         raise VideoRebuildError("Число кадров и длительностей ffconcat не совпадает.")
-    path = None
-    option = f"option framerate {_MANIFEST_FRAME_RATE}\n"
+    manifest = None
+    option = f"option framerate {_MANIFEST_FRAME_RATE}\noption pattern_type none\n"
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", newline="\n", delete=False,
             prefix=".frame-sort-", suffix=".ffconcat", dir=directory,
         ) as stream:
-            path = Path(stream.name)
+            manifest = _TemporaryFile(Path(stream.name), os.fstat(stream.fileno()))
             stream.write("ffconcat version 1.0\n")
-            for frame, duration in zip(frames, durations, strict=True):
+            for frame, duration in zip(frames, _manifest_durations(durations), strict=True):
                 stream.write(_concat_file_line(frame) + "\n")
                 stream.write(option)
                 stream.write(f"duration {_decimal_text(duration)}\n")
@@ -764,9 +855,20 @@ def _write_concat_manifest(
             stream.flush()
             os.fsync(stream.fileno())
     except BaseException:
-        _remove_temporary_file(path)
+        _remove_temporary_file(manifest)
         raise
-    return path
+    return manifest
+
+
+def _manifest_durations(durations: tuple[Decimal | Fraction, ...]) -> Iterator[Decimal]:
+    """Округляет границы интервалов, чтобы погрешность не накапливалась от кадра к кадру."""
+    elapsed = Fraction(0)
+    previous_us = 0
+    for duration in durations:
+        elapsed += Fraction(duration)
+        end_us = round(elapsed * 1_000_000)
+        yield Decimal(end_us - previous_us).scaleb(-6)
+        previous_us = end_us
 
 
 def _concat_file_line(path: Path) -> str:
@@ -779,14 +881,16 @@ def _decimal_text(value: Decimal | Fraction) -> str:
     return format(value, "f")
 
 
-def _reserve_temporary_output(output: Path) -> Path:
+def _reserve_temporary_output(output: Path) -> _TemporaryFile:
     descriptor, name = tempfile.mkstemp(
         prefix=f".{output.stem}.",
         suffix=".building.mp4",
         dir=output.parent,
     )
-    os.close(descriptor)
-    return Path(name)
+    try:
+        return _TemporaryFile(Path(name), os.fstat(descriptor))
+    finally:
+        os.close(descriptor)
 
 
 def _run_ffmpeg(
@@ -810,6 +914,8 @@ def _run_ffmpeg(
         "concat",
         "-safe",
         "0",
+        "-codec:v",
+        "mjpeg",
         "-i",
         os.fspath(manifest),
         "-i",
@@ -856,7 +962,7 @@ def _run_ffmpeg(
         )
     if audio_timestamp_repair is None:
         # Предел FFmpeg имеет микросекундную точность и должен включать последний пакет целиком.
-        encoded_end = timing.normalized_pts[-1] + timing.encoded_last_duration
+        encoded_end = _seconds(timing.normalized_pts[-1]) + timing.encoded_last_duration
         output_limit = max(container_duration, timing.total_duration, encoded_end)
         if output_limit.as_tuple().exponent < -6:
             output_limit = output_limit.quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
@@ -913,13 +1019,12 @@ def _run_command(
         )
     except subprocess.TimeoutExpired as exc:
         elapsed = time.monotonic() - started_at
-        logger.exception("%s превысил тайм-аут за %.3f с.", operation, elapsed)
+        logger.error("%s превысил тайм-аут за %.3f с.", operation, elapsed)
         raise VideoRebuildError(
             f"{operation} не завершился за отведённое время."
         ) from exc
     except OSError as exc:
-        logger.exception("Не удалось запустить %s.", operation)
-        raise VideoRebuildError(f"Не удалось запустить {operation}.") from exc
+        raise VideoRebuildError(f"Не удалось запустить {operation}: {exc}") from exc
     elapsed = time.monotonic() - started_at
     # Все вызовы FFmpeg и ffprobe ограничены уровнем error. Даже при коде 0
     # декодер может сообщить о пропущенном кадре и вернуть неполные данные.
@@ -1091,14 +1196,18 @@ def _verify_audio_counts(source: _MediaProbe, output: _MediaProbe) -> None:
 def _verify_copied_audio_timestamps(source: _MediaProbe, output: _MediaProbe) -> None:
     """Сравнивает метки в секундах относительно начала каждого контейнера."""
     frames = zip(source.audio_frames, output.audio_frames, strict=True)
+    source_base = _positive_time_base((source.audio_stream or {}).get("time_base"))
+    output_base = _positive_time_base((output.audio_stream or {}).get("time_base"))
+    source_start = Fraction(source.start_time)
+    output_start = Fraction(output.start_time)
     for index, (original, copied) in enumerate(frames):
-        source_pts = _finite_decimal(original.get("pts_time"))
-        output_pts = _finite_decimal(copied.get("pts_time"))
+        source_pts = _frame_pts(original, source_base)
+        output_pts = _frame_pts(copied, output_base)
         if source_pts is None or output_pts is None:
             role = _SOURCE_ROLE if source_pts is None else _OUTPUT_ROLE
             raise VideoRebuildError(f"Неизвестна метка PTS {role} аудиокадра {index}.")
-        expected = source_pts - source.start_time
-        actual = output_pts - output.start_time
+        expected = source_pts - source_start
+        actual = output_pts - output_start
         if abs(actual - expected) > _TIMESTAMP_TOLERANCE:
             raise VideoRebuildError(
                 f"Изменилась метка PTS аудиокадра {index}: получено {_decimal_text(actual)} с, "
@@ -1264,13 +1373,45 @@ def _fraction_decimal(value: Any) -> Decimal | None:
     return left / right
 
 
-def _remove_temporary_file(path: Path | None) -> None:
-    if path is None:
+def _remove_windows_file(temporary: _TemporaryFile) -> None:
+    """Windows удаляет только проверенную ссылку при закрытии этого дескриптора."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    with _windows_file(temporary.path, delete=True) as descriptor:
+        temporary.check_owner(descriptor)
+        set_info = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+        set_info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+        set_info.restype = wintypes.BOOL
+        file_disposition_info = 4
+        delete_file = wintypes.BOOLEAN(1)
+        if not set_info(
+            msvcrt.get_osfhandle(descriptor), file_disposition_info,
+            ctypes.byref(delete_file), ctypes.sizeof(delete_file),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _remove_temporary_file(
+    temporary: _TemporaryFile | None, failure: FrameSorterError | None = None,
+) -> None:
+    if temporary is None:
         return
     try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
+        if os.name == "nt":
+            _remove_windows_file(temporary)
+        else:
+            temporary.check_owner()
+            temporary.path.unlink()
+    except FileNotFoundError:
+        return
+    except (OSError, VideoRebuildError) as exc:
+        message = f"Не удалось удалить временный файл {temporary.path}: {exc}"
+        logger.warning("%s", message)
+        if failure is not None:
+            # Сохраняем исходный тип исключения, его причину и диагностику команды.
+            failure.args = (f"{failure} {message}",)
 
 
 def _emit(callback: ProgressCallback | None, **event: Any) -> None:

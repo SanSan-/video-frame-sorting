@@ -4,7 +4,7 @@ import json
 import multiprocessing
 import os
 import subprocess
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from multiprocessing.connection import Connection
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +13,7 @@ from typing import Any, Iterator
 import pytest
 
 from frame_sorter import video
-from tests.test_video import _install_tools, _probe_payload
+from tests.test_video import _install_tools, _probe_payload, _stub_media_tools
 
 _TIMEOUT = 20
 
@@ -128,12 +128,18 @@ def test_concurrent_publication_never_replaces_existing_mp4(
     assert set(tmp_path.iterdir()) == expected
 
 
+def _publish_verified(reserved: video._TemporaryFile, output: Path) -> None:
+    with video._publish_video(reserved, output):
+        assert reserved.path.read_bytes() == b"verified"
+
+
 @pytest.mark.parametrize("occupied", [False, True])
 def test_publish_by_hard_link_respects_late_conflict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, occupied: bool
 ) -> None:
     temporary = tmp_path / "result.building.mp4"
     temporary.write_bytes(b"verified")
+    reserved = video._TemporaryFile(temporary, temporary.lstat())
     output = tmp_path / "result.mp4"
 
     def link(source: Path, target: Path) -> None:
@@ -142,14 +148,14 @@ def test_publish_by_hard_link_respects_late_conflict(
         os.link(source, target)
         assert source.samefile(target)
 
-    monkeypatch.setattr(video, "os", SimpleNamespace(name="posix", link=link))
+    monkeypatch.setattr(video, "os", SimpleNamespace(name="posix", path=os.path, link=link))
     if occupied:
         with pytest.raises(video.VideoRebuildError, match="не будет перезаписан") as exc:
-            video._publish_video(temporary, output)
+            _publish_verified(reserved, output)
         assert isinstance(exc.value.__cause__, FileExistsError)
         assert output.read_bytes() == b"external"
     else:
-        video._publish_video(temporary, output)
+        _publish_verified(reserved, output)
         assert output.read_bytes() == b"verified"
         assert not temporary.exists()
 
@@ -160,6 +166,7 @@ def test_unsupported_hard_links_never_trigger_unsafe_replacement(
 ) -> None:
     temporary = tmp_path / "result.building.mp4"
     temporary.write_bytes(b"verified")
+    reserved = video._TemporaryFile(temporary, temporary.lstat())
     output = tmp_path / "result.mp4"
     failure = OSError("Файловая система не поддерживает жёсткие ссылки.")
 
@@ -168,15 +175,182 @@ def test_unsupported_hard_links_never_trigger_unsafe_replacement(
             target.write_bytes(b"external")
         raise failure
 
-    monkeypatch.setattr(video, "os", SimpleNamespace(name="posix", link=unsupported_link))
+    monkeypatch.setattr(video, "os", SimpleNamespace(name="posix", path=os.path, link=unsupported_link))
     with pytest.raises(video.VideoRebuildError, match="Не удалось опубликовать") as exc:
-        video._publish_video(temporary, output)
+        _publish_verified(reserved, output)
     assert exc.value.__cause__ is failure
     assert str(output) in str(exc.value)
     if occupied:
         assert output.read_bytes() == b"external"
     else:
         assert not output.exists()
+
+
+@pytest.fixture
+def checked_movie(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, Any]]:
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    (folder / "0.jpg").write_bytes(b"jpeg")
+    (tmp_path / "frames.mp4").write_bytes(b"source")
+    source = _probe_payload(["0"], duration="0.040", audio=False)
+    output = _probe_payload(["0"], duration="0.040", audio=False)
+    _stub_media_tools(monkeypatch, source, output)
+    return folder, output
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Проверка запрета записи и удаления в Windows.")
+@pytest.mark.parametrize("replace", [False, True], ids=["write", "replace"])
+@pytest.mark.parametrize("stage", ["before_probe", "probe", "publication"])
+def test_video_protected_through_publication(
+    tmp_path: Path, checked_movie, monkeypatch: pytest.MonkeyPatch, stage: str, replace: bool,
+) -> None:
+    folder, _ = checked_movie
+    other = tmp_path / "other.mp4"
+    other.write_bytes(b"changed")
+    attempts = []
+
+    def interfere() -> None:
+        temporary, = tmp_path.glob("*.building.mp4")
+        attempts.append(temporary)
+        if replace:
+            with pytest.raises(PermissionError):
+                other.replace(temporary)
+        else:
+            with pytest.raises(PermissionError):
+                temporary.write_bytes(b"changed")
+
+    def progress(event: dict[str, Any]) -> None:
+        if stage == "before_probe":
+            if event["phase"] == "verifying_video" and not event["processed"]:
+                interfere()
+            return
+        if event.get("role") != "output":
+            return
+        if stage == "probe":
+            interfere()
+        else:
+            def final_check(path: Path) -> bool:
+                assert not path.exists()
+                interfere()
+                return False
+
+            monkeypatch.setattr(video, "output_name_occupied", final_check)
+
+    result = video.rebuild_video(folder, emit_event=progress)
+
+    assert len(attempts) == 1
+    assert result.output_video.read_bytes() == b"rebuilt"
+    assert other.read_bytes() == b"changed"
+    assert not attempts[0].exists()
+
+
+def test_replaced_temporary_movie_is_neither_published_nor_deleted(tmp_path: Path, checked_movie) -> None:
+    folder, _ = checked_movie
+    other = tmp_path / "other.mp4"
+    other.write_bytes(b"foreign")
+
+    def substitute(event: dict[str, Any]) -> None:
+        if event["phase"] == "rebuilding" and not event["processed"]:
+            temporary, = tmp_path.glob("*.building.mp4")
+            other.replace(temporary)
+
+    with pytest.raises(video.VideoRebuildError):
+        video.rebuild_video(folder, emit_event=substitute)
+
+    assert not (tmp_path / "frames_sorted.mp4").exists()
+    remaining, = tmp_path.glob("*.building.mp4")
+    assert remaining.read_bytes() == b"foreign"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Открытый файл удерживается от удаления в Windows.")
+def test_blocked_movie_cleanup_reports_path_and_original_error(tmp_path: Path, checked_movie) -> None:
+    folder, output = checked_movie
+    output["frames"][0]["duration_time"] = "0.02"
+
+    with ExitStack() as readers:
+        def hold(event: dict[str, Any]) -> None:
+            if event.get("role") == "output":
+                temporary, = tmp_path.glob("*.building.mp4")
+                readers.enter_context(temporary.open("rb"))
+
+        with pytest.raises(video.VideoRebuildError, match="длительность последнего кадра") as caught:
+            video.rebuild_video(folder, emit_event=hold)
+
+    remaining, = tmp_path.glob("*.building.mp4")
+    assert str(remaining) in str(caught.value)
+    assert not (tmp_path / "frames_sorted.mp4").exists()
+    assert not list(tmp_path.glob("*.ffconcat"))
+    assert (tmp_path / "frames.mp4").read_bytes() == b"source"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Открытый файл удерживается от удаления в Windows.")
+def test_blocked_cleanup_after_publication_only_warns(tmp_path: Path, checked_movie, caplog) -> None:
+    folder, _ = checked_movie
+    with ExitStack() as readers:
+        def hold(event: dict[str, Any]) -> None:
+            if event.get("role") == "output":
+                temporary, = tmp_path.glob("*.building.mp4")
+                readers.enter_context(temporary.open("rb"))
+
+        result = video.rebuild_video(folder, emit_event=hold)
+
+    remaining, = tmp_path.glob("*.building.mp4")
+    assert str(remaining) in caplog.text
+    assert result.output_video.read_bytes() == b"rebuilt"
+    assert not list(tmp_path.glob("*.ffconcat"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Удаление по дескриптору Windows.")
+def test_cleanup_does_not_delete_replacement_after_owner_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "final.mp4"
+    temporary = video._reserve_temporary_output(output)
+    temporary.path.write_bytes(b"checked")
+    os.link(temporary.path, output)
+    other = tmp_path / "other.mp4"
+    other.write_bytes(b"foreign")
+    check_owner = video._TemporaryFile.check_owner
+    attempts = []
+
+    def substitute(current, *args):
+        result = check_owner(current, *args)
+        attempts.append(current.path)
+        with pytest.raises(PermissionError):
+            other.replace(current.path)
+        return result
+
+    monkeypatch.setattr(video._TemporaryFile, "check_owner", substitute)
+    video._remove_temporary_file(temporary)
+
+    assert attempts == [temporary.path]
+    assert not temporary.path.exists()
+    assert other.read_bytes() == b"foreign"
+    assert output.read_bytes() == b"checked"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Открытый файл удерживается от удаления в Windows.")
+def test_conflict_check_failure_keeps_validation_error_and_cleanup_path(
+    tmp_path: Path, checked_movie, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder, _ = checked_movie
+    with ExitStack() as readers:
+        def deny(path: Path) -> bool:
+            raise video.ValidationError(f"Нет доступа к цели {path}")
+
+        def hold(event: dict[str, Any]) -> None:
+            if event.get("role") == "output":
+                temporary, = tmp_path.glob("*.building.mp4")
+                readers.enter_context(temporary.open("rb"))
+                monkeypatch.setattr(video, "output_name_occupied", deny)
+
+        with pytest.raises(video.ValidationError, match="Нет доступа к цели") as caught:
+            video.rebuild_video(folder, emit_event=hold)
+
+    remaining, = tmp_path.glob("*.building.mp4")
+    assert str(remaining) in str(caught.value)
+    assert not (tmp_path / "frames_sorted.mp4").exists()
+    assert not list(tmp_path.glob("*.ffconcat"))
 
 
 def test_unreadable_output_entry_is_not_free(tmp_path: Path, monkeypatch) -> None:

@@ -475,6 +475,26 @@ def test_web_operation_rejects_undo_instead_of_sort(frame_directory: Path) -> No
     assert web_app.inspect_folder_artifacts(frame_directory)["actions"]["analyze"]
 
 
+def test_undo_journal_cannot_be_relabelled_as_sort(frame_directory: Path) -> None:
+    from frame_sorter.exceptions import ValidationError
+    from frame_sorter.io_utils import atomic_write_json
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    renamed = apply_rename(folder, analyze_folder(folder).csv_path)
+    restored = apply_rename(folder, renamed.undo_csv_path)
+    journal = json.loads(restored.journal_path.read_text(encoding="utf-8"))
+    journal["kind"] = "sort"
+    atomic_write_json(restored.journal_path, journal)
+    before = _transaction_files(folder)
+    actions = web_app.inspect_folder_artifacts(folder)["actions"]
+    assert not actions["undo"] and not actions["rebuild"]
+    assert _web_action(folder, "undo") == _web_action(folder, "rebuild") == "rejected"
+    with pytest.raises(ValidationError):
+        apply_rename(folder, restored.undo_csv_path)
+    assert _transaction_files(folder) == before
+
+
 @pytest.mark.parametrize("replacement", ["pair", "targets", "legacy"])
 def test_web_operation_undo_requires_selected_sort(
     frame_directory: Path, replacement: str
@@ -534,19 +554,23 @@ def test_web_operation_rechecks_undo_under_lock(
     expected = {}
     preview = web_app.service_api.preview_rename
 
+    def replace_with_sort() -> None:
+        replacement_plan = analyze_folder(folder, output_csv=folder.parent / "replacement.csv")
+        _copy_plan(replacement_plan.csv_path, first.undo_csv_path)
+
     def replace_after_preview(*args, **kwargs):
         result = preview(*args, **kwargs)
         if replacement == "generation":
             apply_rename(folder, first.undo_csv_path)
             apply_rename(folder, analyze_folder(folder).csv_path)
         else:
-            analyze_folder(folder, output_csv=first.undo_csv_path)
+            replace_with_sort()
         assert content_hashes(folder) == snapshot
         expected.update(_transaction_files(folder))
         return result
 
     if replacement == "sort":
-        analyze_folder(folder, output_csv=first.undo_csv_path)
+        replace_with_sort()
         expected.update(_transaction_files(folder))
     else:
         monkeypatch.setattr(web_app.service_api, "preview_rename", replace_after_preview)

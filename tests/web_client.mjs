@@ -229,13 +229,85 @@ async function clearPendingFolder(outcome) {
   assert.doesNotMatch(elements.get("log").textContent, /Прежняя проверка/u);
 }
 
-async function currentRefreshError() {
+async function staleAfterUndo() {
+  window.confirm = () => true;
+  workflow = {actions: {undo: true, rebuild: true}};
   await click("pick");
+  assert.equal(elements.get("rebuild").disabled, false);
+  job = activeJob(jobId, 8);
+  await click("undo");
+  job = {...job, status: "completed", active: false, terminal: true};
+  const {started, result} = delayRequest("/api/refresh");
+  streams[0].send(9, {type: "done", status: "completed"});
+  await started;
+  result.reject(new Error("Состояние после отмены недоступно"));
+  await setImmediate();
+  assert.match(elements.get("log").textContent, /Состояние после отмены недоступно/u);
+  assert.equal(elements.get("undo").disabled, true);
+  assert.equal(elements.get("rebuild").disabled, true);
+  workflow = {actions: {analyze: true}};
+  await click("refresh");
+  assert.equal(elements.get("analyze").disabled, false);
+}
+
+async function restoringJob(outcome) {
+  job = activeJob(jobId, 8);
+  const {started, result} = delayRequest("/api/refresh");
+  const boot = import(new URL("app.js", staticDir));
+  await started;
+  assert.equal(streams.length, 1);
+  const [stream] = streams;
+  assert.equal(stream.path, "/api/stream/" + jobId + "?cursor=8");
+  stream.send(9, {type: "log", message: "номер 9"});
+  if (outcome === "restoreDone") {
+    job = {...job, status: "completed", active: false, terminal: true};
+    stream.send(10, {type: "done"});
+    await setImmediate();
+    finishOldRequest(result, "success");
+    await boot;
+    assert.equal(elements.get("workflowWarnings").textContent, "");
+    assert.equal(elements.get("analyze").disabled, false);
+    return;
+  }
+  if (outcome === "restoreError") {
+    result.reject(new Error("Начальная проверка недоступна"));
+  } else {
+    elements.get("folder").dispatchEvent(new Event("blur"));
+    result.resolve({ok: true, json: async () => ({folder, workflow})});
+  }
+  await boot;
+  await setImmediate();
+  assert.equal(streams.length, 1);
+  assert.equal(stream.closed, false);
+  assert.equal(elements.get("folder").readOnly, true);
+  assert.equal(elements.get("analyze").disabled, true);
+  assert.equal(elements.get("terminalStatus").textContent, "в работе");
+  stream.send(9, {type: "log", message: "повтор"});
+  assert.match(elements.get("log").textContent, /номер 9/u);
+  assert.doesNotMatch(elements.get("log").textContent, /повтор/u);
+  job = {...job, status: "completed", active: false, terminal: true};
+  stream.send(10, {type: "done"});
+  await setImmediate();
+  assert.ok(stream.closed);
+  assert.equal(elements.get("analyze").disabled, false);
+}
+
+async function currentRefreshError() {
+  workflow = {actions: {undo: true, rebuild: true}};
+  await click("pick");
+  assert.equal(elements.get("undo").disabled, false);
+  const fetchBeforeError = globalThis.fetch;
   globalThis.fetch = async () => { throw new Error("Текущая проверка каталога"); };
   await click("refresh");
   assert.match(elements.get("log").textContent, /Текущая проверка каталога/u);
   assert.equal(elements.get("terminalStatus").textContent, "ошибка");
   assert.equal(elements.get("refresh").disabled, false);
+  assert.equal(elements.get("undo").disabled, true);
+  assert.equal(elements.get("rebuild").disabled, true);
+  globalThis.fetch = fetchBeforeError;
+  workflow = {actions: {analyze: true}};
+  await click("refresh");
+  assert.equal(elements.get("analyze").disabled, false);
 }
 
 async function interrupted() {
@@ -307,6 +379,7 @@ const scenarios = {
   sorted: () => checkStage(2, "rebuild", "Собрать MP4"),
   reconnect,
   currentRefreshError,
+  staleAfterUndo,
   clearPendingSuccess: () => clearPendingFolder("success"),
   clearPendingError: () => clearPendingFolder("error"),
   interrupted,
@@ -329,7 +402,9 @@ const delayed = {
 };
 
 const scenario = process.argv[2];
-if (Object.hasOwn(delayed, scenario)) {
+if (["restoreError", "restoreOverlap", "restoreDone"].includes(scenario)) {
+  await restoringJob(scenario);
+} else if (Object.hasOwn(delayed, scenario)) {
   await lateResponse(...delayed[scenario]);
 } else {
   if (["reconnect", "switchJob", "leavePage", "interrupted"].includes(scenario)) job = activeJob(jobId, 8);

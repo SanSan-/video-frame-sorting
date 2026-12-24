@@ -134,3 +134,38 @@ def test_real_ffmpeg_preserves_exact_last_packet(
 
     assert _packet_timing(result.output_video) == ("1/90000", [(0, 3600), (3600, expected)])
     assert original.read_bytes() == before
+
+
+def test_exact_stream_end_without_packet_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = {
+        "index": 0, "codec_type": "video", "time_base": "1/48000",
+        "duration_ts": 1924, "duration": "0.040083",
+    }
+    payload = {
+        "format": {"format_name": "mp4"}, "streams": [stream],
+        "frames": [{"stream_index": 0, "media_type": "video", "pts": 0}],
+    }
+    read_probe = Mock(return_value=payload)
+    monkeypatch.setattr(video, "_probe_json", read_probe)
+    probe = video._probe_media(Path("input.mp4"), "ffprobe", ffmpeg="ffmpeg")
+    timing = video._frame_timing(probe, expected_count=1, output=False)
+    assert timing.last_duration_ticks == 3608
+    command = read_probe.call_args.args[0]
+    assert "duration_ts" in command[command.index("-show_entries") + 1]
+
+
+@pytest.mark.parametrize("last", [4447, 4448, 4449])
+def test_aac_interval_at_exact_tolerance(last: int) -> None:
+    probe = video._MediaProbe(
+        video_stream={}, video_frames=(), audio_stream_count=1,
+        audio_stream={
+            "codec_name": "aac", "time_base": "1/24000", "sample_rate": "24000",
+            "duration_ts": 3072, "duration": "0.128000",
+        },
+        audio_frames=tuple(
+            {"pts": pts, "nb_samples": 1024, "duration": 1024, "duration_time": "0.042667"}
+            for pts in (0, 1024, last)
+        ),
+        reported_duration=None,
+    )
+    assert (video._audio_timestamp_repair(probe) is not None) == (last > 4448)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -286,3 +287,78 @@ def test_rebuild_rejects_dangling_output(
     assert "уже существует" in cli_log.read_text(encoding="utf-8")
     assert output.is_symlink() and not destination.exists()
     assert original.read_bytes() == b"source"
+
+
+@pytest.mark.parametrize(
+    "command, option",
+    [
+        ("analyze", "--folder"),
+        ("analyze", "--output"),
+        ("preview", "--csv"),
+        ("recover", "--journal"),
+        ("rebuild", "--original-video"),
+        ("rebuild", "--output-video"),
+    ],
+)
+def test_cli_home_lookup_failure(
+    frame_directory: Path, cli_log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], command: str, option: str,
+) -> None:
+    expanduser = Path.expanduser
+
+    def unavailable_home(path: Path) -> Path:
+        if path.parts and path.parts[0] == "~":
+            raise RuntimeError("Could not determine home directory.")
+        return expanduser(path)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "expanduser", unavailable_home)
+    arguments = [command, "--folder", str(frame_directory)]
+    if option == "--folder":
+        arguments[-1] = "~"
+    else:
+        arguments.extend([option, "~/file.csv" if command in {"analyze", "preview"} else "~/file.mp4"])
+    if option == "--output-video":
+        (frame_directory.parent / f"{frame_directory.name}.mp4").write_bytes(b"source")
+    assert main(arguments) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    for message in (captured.err, cli_log.read_text(encoding="utf-8")):
+        assert "домашн" in message.casefold() and "~" in message
+        assert "Traceback" not in message
+    assert not list(tmp_path.rglob("frame-sort-plan.*"))
+
+
+@pytest.mark.parametrize(
+    "failure, diagnostic",
+    [
+        (PermissionError("отказ"), "Не удалось запустить ffprobe"),
+        (subprocess.TimeoutExpired("ffprobe", 1), "ffprobe не завершился за отведённое время"),
+    ],
+    ids=["launch", "timeout"],
+)
+def test_cli_ffprobe_failure(
+    frame_directory: Path, cli_log: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], failure: Exception, diagnostic: str,
+) -> None:
+    from frame_sorter import video
+
+    def fail_probe(command: list[str], **kwargs) -> None:
+        assert command[0] == "ffprobe"
+        raise failure
+
+    monkeypatch.setattr(video, "_resolve_tool", lambda tool: tool)
+    monkeypatch.setattr(video.subprocess, "run", fail_probe)
+    source = frame_directory.parent / f"{frame_directory.name}.mp4"
+    source.write_bytes(b"source")
+
+    assert main(["rebuild", "--folder", str(frame_directory)]) == 1
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err + captured.out
+    log = cli_log.read_text(encoding="utf-8")
+    assert diagnostic in captured.err
+    assert diagnostic in log
+    if isinstance(failure, PermissionError):
+        assert str(failure) in captured.err and str(failure) in log
+    assert source.read_bytes() == b"source"
+    assert not source.with_stem(source.stem + "_sorted").exists()

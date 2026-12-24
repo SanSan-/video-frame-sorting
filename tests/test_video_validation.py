@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 from copy import deepcopy
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,116 @@ def _assert_rejected(folder: Path, reason: str) -> str:
         video.rebuild_video(folder)
     assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
     return str(caught.value)
+
+
+@pytest.fixture
+def two_frame_video(tmp_path: Path) -> Path:
+    _run_real([
+        video._resolve_tool("ffmpeg"), "-nostdin", "-loglevel", "error", "-f", "lavfi",
+        "-i", "testsrc2=s=96x64:r=25:d=0.08", "-an", "-c:v", "libx264", "-bf", "0",
+        str(tmp_path / "frames.mp4"),
+    ])
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    return folder
+
+
+@_REAL_TOOLS
+def test_real_ffmpeg_reads_literal_percent_names(two_frame_video: Path) -> None:
+    Image.new("RGB", (96, 64), "blue").save(two_frame_video / "cam_0.jpg")
+    Image.new("RGB", (96, 64), "red").save(two_frame_video / "cam_%d.jpg")
+
+    result = video.rebuild_video(two_frame_video)
+
+    # Счётчик и метки не обнаруживают повтор первого изображения вместо второго.
+    decoded = subprocess.run(
+        [
+            video._resolve_tool("ffmpeg"), "-v", "error", "-nostdin", "-i", str(result.output_video),
+            "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ],
+        capture_output=True, check=True, timeout=15,
+    ).stdout
+    frame_size = 96 * 64 * 3
+    assert len(decoded) == 2 * frame_size
+    assert decoded[2] > 200 and decoded[0] < 40
+    assert decoded[frame_size] > 200 and decoded[frame_size + 2] < 40
+
+
+@_REAL_TOOLS
+@pytest.mark.parametrize("formats", [("PNG", "PNG"), ("PNG", "JPEG"), ("JPEG", "PNG")])
+def test_real_ffmpeg_rejects_png_under_jpeg_extension(
+    two_frame_video: Path, formats: tuple[str, str],
+) -> None:
+    for pos, image_format in enumerate(formats):
+        Image.new("RGB", (96, 64), "red").save(two_frame_video / f"{pos}.jpg", format=image_format)
+
+    _assert_rejected(two_frame_video, "ffmpeg|JPEG")
+
+
+@pytest.mark.parametrize(
+    ("source_delta", "output_delta", "allowed"),
+    [(40_011, 3691, False), (40_000, 3690, True), (40_012, 3691, True)],
+)
+def test_video_pts_in_ticks_across_time_bases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_delta: int, output_delta: int, allowed: bool,
+) -> None:
+    folder = _images(tmp_path, 2)
+    (tmp_path / "frames.mp4").write_bytes(b"source")
+
+    def probe(start: int, ticks: int, scale: int) -> dict[str, Any]:
+        pts = [start, start + ticks]
+        data = _probe_payload([f"{n / scale:.6f}" for n in pts], duration="0.081", audio=False)
+        data["streams"][0]["time_base"] = f"1/{scale}"
+        for frame, value in zip(data["frames"], pts, strict=True):
+            frame["pts"] = value
+        return data
+
+    commands = _stub_media_tools(
+        monkeypatch, probe(1_000_000, source_delta, 1_000_000), probe(-90_000, output_delta, 90_000),
+    )
+    if allowed:
+        assert video.rebuild_video(folder).frame_count == 2
+    else:
+        _assert_rejected(folder, "метка времени кадра 1")
+    for command in commands:
+        if "-show_frames" in command:
+            fields = command[command.index("-show_entries") + 1].split("frame=")[1].split(":")[0]
+            assert "pts" in fields.split(",")
+
+
+def test_long_variable_timeline_preserves_boundary_after_twelve_thousand_intervals() -> None:
+    durations = (Fraction(1001, 30000), Fraction(1, 25)) * 6000
+    assert sum(video._manifest_durations(durations)) == video.Decimal("440.200000")
+
+
+def test_concat_rounding_does_not_accumulate_per_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = _images(tmp_path, 7)
+    (tmp_path / "frames.mp4").write_bytes(b"source")
+    data = _probe_payload(
+        [f"{n * 1001 / 30000:.6f}" for n in range(7)], duration="0.233567", audio=False,
+    )
+    data["streams"][0]["time_base"] = "1/30000"
+    for n, frame in enumerate(data["frames"]):
+        frame.update(pts=str(n * 1001), duration=1001)
+    _stub_media_tools(monkeypatch, data, data)
+    durations = []
+
+    def capture(event: dict[str, Any]) -> None:
+        if event["phase"] == "rebuilding":
+            manifest, = tmp_path.glob("*.ffconcat")
+            durations.extend(
+                video.Decimal(line.split()[1])
+                for line in manifest.read_text(encoding="utf-8").splitlines()
+                if line.startswith("duration ")
+            )
+
+    video.rebuild_video(folder, emit_event=capture)
+
+    # Шесть интервалов по 1001/30000 с дают 0,200200 с. Округление каждого добавит 2 мкс.
+    assert len(durations) == 7
+    assert sum(durations[:6]) == video.Decimal("0.200200")
 
 
 @_REAL_TOOLS

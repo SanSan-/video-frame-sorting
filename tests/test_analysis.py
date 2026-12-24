@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -234,3 +235,161 @@ def test_strict_similarity_does_not_override_unknown_lag() -> None:
     )
 
     assert all(item.duplicate_index != 8 for item in matches)
+
+
+def test_single_underscore_uses_default_names(tmp_path: Path) -> None:
+    for name in ("_08.jpg", "_09.jpg"):
+        Image.new("L", (16, 16)).save(tmp_path / name)
+    result = analyze_folder(tmp_path)
+    meta = json.loads(result.metadata_path.read_text(encoding="utf-8"))
+    assert meta["target_names"] == ["frame_00000.jpg", "frame_00001.jpg"]
+
+
+@pytest.mark.parametrize(("first", "expected"), [(0, []), (40, [1])])
+def test_equal_candidates_keep_earliest_before_lag_check(
+    tmp_path: Path, first: int, expected: list[int]
+) -> None:
+    for i, level in enumerate((first, 0, 80, 90, 110, 120, 140, 100, 0, 200)):
+        Image.new("L", (64, 36), level).save(tmp_path / f"cam_{i}.jpg", quality=100)
+    result = analyze_folder(tmp_path)
+    meta = json.loads(result.metadata_path.read_text(encoding="utf-8"))
+    assert [m["source_index"] for m in meta["matches"] if m["duplicate_index"] == 8] == expected
+
+
+def test_settings_round_trip_preserves_plan(frame_directory: Path) -> None:
+    result = analyze_folder(frame_directory)
+    original = result.csv_path.read_bytes()
+    settings = json.loads(result.metadata_path.read_text(encoding="utf-8"))["settings"]
+    repeated = analyze_folder(frame_directory, settings=settings)
+    assert repeated.plan_id == result.plan_id
+    assert repeated.csv_path.read_bytes() == original
+    assert settings["strict_return_lags"] == [7, 14]
+    with pytest.raises(ValidationError, match="local-return-v3"):
+        analyze_folder(frame_directory, settings={**settings, "strict_return_lags": [14, 7]})
+
+
+@pytest.mark.parametrize("target", [
+    ".frame-sort-state/transaction-test.csv",
+    ".frame-sort-state/inner/plan.csv",
+    "frame-sort-undo-0123456789abcdef0123456789abcdef.csv",
+])
+def test_reserved_output_rejected_before_writing(frame_directory: Path, target: str) -> None:
+    path = frame_directory / target
+    with pytest.raises(ValidationError, match="служебн|обратн"):
+        analyze_folder(frame_directory, output_csv=path)
+    assert not path.exists()
+    assert not path.with_suffix(".meta.json").exists()
+    assert not (frame_directory / ".frame-sort-state").exists()
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_analysis_preserves_undo_plan(frame_directory: Path, move: bool) -> None:
+    plan = analyze_folder(frame_directory, output_csv=frame_directory / "frame-sort-undo-regular.csv")
+    undo = apply_rename(frame_directory, plan.csv_path).undo_csv_path
+    meta = undo.with_suffix(".meta.json")
+    if move:
+        undo = undo.rename(undo.with_name("restore.csv"))
+        meta = meta.rename(undo.with_suffix(".meta.json"))
+    pair = undo.read_bytes(), meta.read_bytes()
+    with pytest.raises(ValidationError, match="обратн"):
+        analyze_folder(frame_directory, output_csv=undo)
+    assert undo.read_bytes() == pair[0]
+    assert meta.read_bytes() == pair[1]
+    preview_rename(frame_directory, undo)
+
+
+def test_undo_appears_before_publication(frame_directory: Path) -> None:
+    plan = analyze_folder(frame_directory)
+    undo = apply_rename(frame_directory, plan.csv_path).undo_csv_path
+    target = frame_directory / "new.csv"
+    meta = target.with_suffix(".meta.json")
+    pair = undo.read_bytes(), undo.with_suffix(".meta.json").read_bytes()
+
+    def on_progress(event):
+        if not target.exists():
+            target.write_bytes(pair[0])
+            meta.write_bytes(pair[1])
+
+    with pytest.raises(ValidationError, match="обратн"):
+        analyze_folder(frame_directory, target, emit_event=on_progress)
+    assert target.read_bytes() == pair[0]
+    assert meta.read_bytes() == pair[1]
+
+
+@pytest.mark.parametrize("ext", [".jpg", ".JPEG"])
+def test_analysis_rejects_disguised_png(tmp_path: Path, ext: str) -> None:
+    path = tmp_path / ("image" + ext)
+    Image.new("L", (32, 24)).save(path, format="PNG")
+    before = path.read_bytes()
+    with pytest.raises(ValidationError, match="image"):
+        analyze_folder(tmp_path)
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+def test_preexisting_plan_for_png_rejected(tmp_path: Path, operation) -> None:
+    path = tmp_path / "image.jpg"
+    Image.new("L", (32, 24)).save(path)
+    plan = analyze_folder(tmp_path)
+    Image.new("L", (32, 24)).save(path, format="PNG")
+    before = path.read_bytes()
+    meta = json.loads(plan.metadata_path.read_text(encoding="utf-8"))
+    meta["snapshot"][0].update(
+        size=len(before), mtime_ns=path.stat().st_mtime_ns, sha256=hashlib.sha256(before).hexdigest()
+    )
+    meta["snapshot_sha256"] = analysis.snapshot_digest(meta["snapshot"])
+    meta["plan_id"] = analysis.sort_plan_id(AnalysisSettings(), meta["snapshot_sha256"], [0], None)
+    plan.metadata_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValidationError, match="image"):
+        operation(tmp_path, plan.csv_path)
+    assert path.read_bytes() == before
+    assert not list((tmp_path / ".frame-sort-state").glob("transaction-*.json"))
+
+
+@pytest.mark.parametrize("route", ["state_link", "alias", "destination"])
+def test_logical_and_resolved_state_paths_are_protected(
+    frame_directory: Path, tmp_path: Path, route: str
+) -> None:
+    state = frame_directory / ".frame-sort-state"
+    external = tmp_path / "elsewhere"
+    link, target = (external, state) if route == "alias" else (state, external)
+    target.mkdir()
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows не разрешила создание ссылки.")
+        raise
+    parent = target if route == "destination" else link
+    with pytest.raises(ValidationError, match="служебн"):
+        analyze_folder(frame_directory, parent / "transaction-test.csv")
+    assert not list(target.iterdir())
+    assert link.is_symlink()
+
+
+def test_invalid_exif_preserves_existing_plan(tmp_path: Path) -> None:
+    path = tmp_path / "broken.jpg"
+    Image.new("L", (8, 8), 100).save(path, "JPEG", exif=b"Exif\x00\x00II", dpi=(96, 96))
+    (tmp_path / "frame-sort-plan.csv").write_text("old", encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    with pytest.raises(ValidationError, match="Не удалось декодировать broken.jpg"):
+        analyze_folder(tmp_path)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_expanded_index_respects_windows_name_limit(tmp_path: Path, extra: int) -> None:
+    prefix = "🎞" * 124 + "a" * extra
+    for digit in "0123456789١":
+        Image.new("L", (8, 8)).save(tmp_path / f"{prefix}_{digit}.jpg")
+    if extra:
+        with pytest.raises(ValidationError, match="255"):
+            analyze_folder(tmp_path)
+        assert len(list(tmp_path.iterdir())) == 11
+    else:
+        plan = analyze_folder(tmp_path)
+        preview_rename(tmp_path, plan.csv_path)
+        assert json.loads(plan.metadata_path.read_text(encoding="utf-8"))["target_names"][-1] == (
+            f"{prefix}_10.jpg"
+        )

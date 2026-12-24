@@ -6,19 +6,24 @@ import csv
 import hashlib
 import io
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-from PIL import ExifTags, Image, ImageOps
+from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 
 from frame_sorter.exceptions import AnalysisCancelledError, ValidationError
 from frame_sorter.io_utils import (
+    STATE_DIRECTORY_NAME,
+    UNDO_VERSION,
     atomic_write_json,
     atomic_write_text,
+    expand_user_path,
     frame_snapshot,
     metadata_path_for,
+    safe_jpeg_name,
     snapshot_digest,
     validate_frames_directory,
 )
@@ -68,6 +73,8 @@ def analyze_frames(
     if settings is not None:
         _validate_settings(settings)
     sequence = validate_frames_directory(folder)
+    if not all(map(safe_jpeg_name, sequence.target_names)):
+        raise ValidationError("Недопустимое итоговое имя JPEG. Предел длины — 255 единиц UTF-16.")
     csv_path = _resolve_output_path(sequence, output_csv)
     metadata_path = metadata_path_for(csv_path)
     _emit(
@@ -163,7 +170,9 @@ def _load_features(
         try:
             encoded = frame.path.read_bytes()
             content_hashes[frame.name] = hashlib.sha256(encoded).hexdigest()
-            with Image.open(io.BytesIO(encoded)) as source:
+            with Image.open(io.BytesIO(encoded), formats=("JPEG",)) as source:
+                if source.format != "JPEG":
+                    raise ValidationError(f"Ожидался формат JPEG: {frame.name}")
                 normalized, pixel_key = _image_features(source)
                 pixel_keys.append(pixel_key)
                 thumbnail = normalized.resize(
@@ -181,7 +190,9 @@ def _load_features(
             raise ValidationError(
                 f"Не удалось декодировать {frame.name}: превышен предел числа пикселей."
             ) from exc
-        except (OSError, ValueError) as exc:
+        except UnidentifiedImageError as exc:
+            raise ValidationError(f"Не удалось декодировать {frame.name}: ожидался JPEG.") from exc
+        except (OSError, SyntaxError, ValueError) as exc:
             raise ValidationError(f"Не удалось декодировать {frame.name}: {exc}") from exc
         if (position + 1) % 128 == 0 or position + 1 == count:
             _emit(
@@ -425,6 +436,7 @@ def _publish_plan(
     for position, source_index in enumerate(order):
         writer.writerow((position, sequence.frames[source_index].name))
     csv_text = output.getvalue()
+    _check_plan_destination(sequence.folder, csv_path)
     atomic_write_text(csv_path, csv_text)
     metadata: dict[str, Any] = {
         "schema_version": 1,
@@ -466,13 +478,35 @@ def _publish_plan(
 def _resolve_output_path(
     sequence: FrameSequence, output_csv: str | Path | None
 ) -> Path:
-    path = sequence.folder / DEFAULT_PLAN_NAME if output_csv is None else Path(output_csv).expanduser()
+    path = sequence.folder / DEFAULT_PLAN_NAME if output_csv is None else expand_user_path(output_csv)
     if path.suffix.casefold() != ".csv":
         raise ValidationError("Путь результата должен иметь расширение .csv.")
-    path = path.parent.resolve(strict=False) / path.name
-    if path.is_symlink():
+    _check_plan_destination(sequence.folder, path)
+    return path.parent.resolve(strict=False) / path.name
+
+
+def _check_plan_destination(folder: Path, path: Path) -> None:
+    """Исключает каталог состояния и обратные пары, в том числе перенесённые."""
+    meta = metadata_path_for(path)
+    if path.is_symlink() or meta.is_symlink():
         raise ValidationError("Путь результата не должен быть символьной ссылкой.")
-    return path
+    parent = path.parent.resolve(strict=False)
+    state = (folder / STATE_DIRECTORY_NAME).resolve(strict=False)
+    if parent.is_relative_to(state) or any(
+        part.casefold() == STATE_DIRECTORY_NAME for part in (*path.parent.parts, *parent.parts)
+    ):
+        raise ValidationError("План нельзя записывать в служебный каталог транзакций.")
+    if re.fullmatch(r"frame-sort-undo-[0-9a-f]{32}\.csv", path.name, re.IGNORECASE):
+        raise ValidationError("Имя зарезервировано для обратного плана.")
+    if not meta.is_file():
+        return
+    try:
+        data = json.loads(meta.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError):
+        # Повреждённые метаданные обычного плана допускают повторный анализ.
+        return
+    if isinstance(data, dict) and data.get("algorithm_version") == UNDO_VERSION:
+        raise ValidationError("Анализ не может заменить обратный план.")
 
 
 def sort_plan_id(
