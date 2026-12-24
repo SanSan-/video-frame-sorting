@@ -31,6 +31,8 @@ from frame_sorter.models import FrameSequence, RenamePreview, RenameResult
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 LOCK_FILE_NAME = ".frame-sort.lock"
+UNDO_VERSION = "undo-v1"
+UNDO_NAMING_MODE = "undo-original-names"
 ROLLBACK_PHASES = frozenset(
     {
         "prepared",
@@ -337,17 +339,11 @@ def _validated_metadata(sequence: FrameSequence, plan_path: Path) -> dict[str, A
     metadata = _read_json(metadata_path)
     if metadata.get("schema_version") != 1:
         raise ValidationError("Версия метаданных плана не поддерживается.")
-    if metadata.get("algorithm_version") not in (ALGORITHM_VERSION, "undo-v1"):
-        raise ValidationError("Версия алгоритма плана не поддерживается; выполните новый анализ.")
+    _validate_plan_kind(sequence, metadata)
     if not isinstance(metadata.get("plan_id"), str) or not metadata["plan_id"]:
         raise ValidationError("Метаданные не содержат корректный plan_id.")
     if metadata.get("folder") != str(sequence.folder):
         raise ValidationError("CSV был создан для другого каталога.")
-    if metadata["algorithm_version"] == ALGORITHM_VERSION and (
-        "base_transaction_id" not in metadata
-        or metadata["base_transaction_id"] != sequence.base_transaction_id
-    ):
-        raise ValidationError("План не соответствует истории переименований. Выполните новый анализ.")
     if metadata.get("csv_sha256") != file_sha256(plan_path):
         raise ValidationError("CSV изменился после анализа; создайте новый план.")
     current_snapshot = frame_snapshot(sequence, frame_content_hashes(sequence))
@@ -358,6 +354,34 @@ def _validated_metadata(sequence: FrameSequence, plan_path: Path) -> dict[str, A
     if metadata.get("frame_count") != len(sequence.frames):
         raise ValidationError("Число кадров не совпадает с метаданными CSV.")
     return metadata
+
+
+def _validate_plan_kind(sequence: FrameSequence, metadata: dict[str, Any]) -> None:
+    """Сверяет вид плана с версией и привязкой к истории до подготовки транзакции."""
+    mode = metadata.get("naming_mode")
+    version = metadata.get("algorithm_version")
+    settings = metadata.get("settings")
+    if mode == UNDO_NAMING_MODE:
+        if (
+            version != UNDO_VERSION
+            or settings != {"kind": "undo"}
+            or "base_transaction_id" in metadata
+        ):
+            raise ValidationError("Метаданные обратного плана противоречат его виду.")
+        return
+
+    if (
+        mode != sequence.naming_mode
+        or version != ALGORITHM_VERSION
+        or not isinstance(settings, dict)
+        or settings.get("kind") == "undo"
+    ):
+        raise ValidationError("Неверная версия или вид плана сортировки. Выполните новый анализ.")
+    if (
+        "base_transaction_id" not in metadata
+        or metadata["base_transaction_id"] != sequence.base_transaction_id
+    ):
+        raise ValidationError("План не соответствует истории переименований. Выполните новый анализ.")
 
 
 def _validated_target_names(
@@ -498,10 +522,10 @@ def _write_undo_plan(
     ).hexdigest()
     metadata = {
         "schema_version": 1,
-        "algorithm_version": "undo-v1",
+        "algorithm_version": UNDO_VERSION,
         "plan_id": plan_id,
         "folder": str(folder),
-        "naming_mode": "undo-original-names",
+        "naming_mode": UNDO_NAMING_MODE,
         "target_names": [frame.name for frame in sequence.frames],
         "frame_count": len(sequence.frames),
         "csv_sha256": file_sha256(undo_csv),

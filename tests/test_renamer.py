@@ -42,6 +42,8 @@ def test_apply_preserves_content_and_undo_restores_names(
     assert json.loads(result.journal_path.read_text(encoding="utf-8"))["status"] == "completed"
     assert not list(frame_directory.glob(".frame-sort-*.tmp"))
 
+    preview = preview_rename(frame_directory, result.undo_csv_path)
+    assert preview.rename_count == result.renamed_count
     apply_rename(frame_directory, result.undo_csv_path)
     assert content_hashes(frame_directory) == original
 
@@ -62,6 +64,67 @@ def test_apply_rechecks_transaction_after_successful_preview(frame_directory: Pa
     assert set(restored.journal_path.parent.glob("transaction-*.json")) == {
         renamed.journal_path,
         restored.journal_path,
+    }
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+@pytest.mark.parametrize("after_undo", [False, True], ids=["fresh", "restored"])
+def test_sort_plan_rejects_undo_version(
+    frame_directory: Path, operation, after_undo: bool
+) -> None:
+    plan = analyze_folder(frame_directory)
+    preview_rename(frame_directory, plan.csv_path)
+    if after_undo:
+        renamed = apply_rename(frame_directory, plan.csv_path)
+        apply_rename(frame_directory, renamed.undo_csv_path)
+
+    metadata = json.loads(plan.metadata_path.read_text(encoding="utf-8"))
+    metadata["algorithm_version"] = "undo-v1"
+    renamer.atomic_write_json(plan.metadata_path, metadata)
+    before = _rename_files(frame_directory)
+
+    with pytest.raises(ValidationError, match="новый анализ"):
+        operation(frame_directory, plan.csv_path)
+
+    assert _rename_files(frame_directory) == before
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+@pytest.mark.parametrize(
+    "inconsistent",
+    [
+        {"algorithm_version": renamer.ALGORITHM_VERSION},
+        {"algorithm_version": renamer.ALGORITHM_VERSION, "base_transaction_id": None},
+        {"settings": {}},
+        {"naming_mode": "preserved-numeric-pattern"},
+        {"base_transaction_id": None},
+    ],
+    ids=["version", "version-with-binding", "settings", "naming-mode", "binding"],
+)
+def test_undo_plan_rejects_inconsistent_metadata(
+    frame_directory: Path, operation, inconsistent: dict
+) -> None:
+    plan = analyze_folder(frame_directory)
+    result = apply_rename(frame_directory, plan.csv_path)
+    path = renamer.metadata_path_for(result.undo_csv_path)
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    metadata.update(inconsistent)
+    if "base_transaction_id" in inconsistent:
+        metadata["base_transaction_id"] = result.transaction_id
+    renamer.atomic_write_json(path, metadata)
+    before = _rename_files(frame_directory)
+
+    with pytest.raises(ValidationError):
+        operation(frame_directory, result.undo_csv_path)
+
+    assert _rename_files(frame_directory) == before
+
+
+def _rename_files(folder: Path) -> dict[Path, str]:
+    return {
+        path: renamer.file_sha256(path)
+        for path in folder.rglob("*")
+        if path.is_file() and path.name != renamer.LOCK_FILE_NAME
     }
 
 

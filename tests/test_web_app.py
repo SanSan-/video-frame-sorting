@@ -190,7 +190,12 @@ def test_direct_rename_rejects_stale_algorithm_without_changing_frames(
     assert not list(frame_directory.glob("frame-sort-undo-*.csv"))
 
 
-def test_direct_rename_rejects_restored_plan_after_undo(frame_directory: Path) -> None:
+@pytest.mark.parametrize("version_override", [None, "undo-v1"])
+def test_direct_rename_rejects_restored_plan_after_undo(
+    frame_directory: Path,
+    version_override: str | None,
+) -> None:
+    from frame_sorter.io_utils import atomic_write_json
     from frame_sorter.service import analyze_folder, apply_rename
     from tests.conftest import content_hashes
 
@@ -202,7 +207,12 @@ def test_direct_rename_rejects_restored_plan_after_undo(frame_directory: Path) -
     analyze_folder(frame_directory)
     newer = restored.journal_path.stat().st_mtime_ns + 10_000_000_000
     for path, data in previous_pair.items():
-        path.write_bytes(data)
+        if path == plan.metadata_path and version_override is not None:
+            metadata = json.loads(data.decode("utf-8"))
+            metadata["algorithm_version"] = version_override
+            atomic_write_json(path, metadata)
+        else:
+            path.write_bytes(data)
         os.utime(path, ns=(newer, newer))
     client = TestClient(web_app.app)
     started = client.post(
