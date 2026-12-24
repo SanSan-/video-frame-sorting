@@ -4,7 +4,9 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from frame_sorter.web.picker import pick_directory, pick_video
+import pytest
+
+from frame_sorter.web.picker import PickerError, _validate_video_path, pick_directory, pick_video
 
 
 def test_picker_returns_resolved_directory(tmp_path: Path, monkeypatch) -> None:
@@ -75,3 +77,12 @@ def test_video_picker_selects_new_output_name(tmp_path: Path, monkeypatch) -> No
 
     assert pick_video("output", initial_directory=tmp_path) == output.resolve()
     assert destroyed == [True]
+
+
+def test_picker_rejects_dangling_output(tmp_path: Path, dangling_output) -> None:
+    output = tmp_path / "requested.mp4"
+    destination = dangling_output(output)
+    selected = str(output)
+    with pytest.raises(PickerError, match="уже существует"):
+        _validate_video_path(selected, "output")
+    assert output.is_symlink() and not destination.exists()

@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -17,6 +17,8 @@ DEFAULT_MAX_EVENTS_PER_JOB = 2_000
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
 DEFAULT_MAX_LOG_LINES = 250
 RECOVERY_ERROR = "Задача была прервана перезапуском приложения."
+# Выше любого номера из памяти, даже если последние события не попали в SQLite.
+RECOVERY_EVENT_ID = 2**53 - 1  # Number.MAX_SAFE_INTEGER
 _JOB_SNAPSHOT_LABEL = "Snapshot задачи"
 
 
@@ -78,8 +80,10 @@ class SQLiteJobStore:
         self,
         snapshot: Mapping[str, Any],
         events: Iterable[tuple[int, Mapping[str, Any]]] = (),
+        *,
+        before_commit: Callable[[], None] | None = None,
     ) -> None:
-        """Атомарно сохраняет snapshot и новые события."""
+        """Сохраняет снимок и события, откатывая и вытеснение при отказе перед фиксацией."""
         normalized = _json_mapping(snapshot, _JOB_SNAPSHOT_LABEL)
         job_id = str(normalized.get("job_id") or "").strip()
         if not job_id:
@@ -99,6 +103,8 @@ class SQLiteJobStore:
             _nonnegative_int(normalized.get("latest_event_id", 0), "latest_event_id"),
             max((event_id for event_id, _ in normalized_events), default=0),
         )
+        if latest_event_id >= RECOVERY_EVENT_ID:
+            raise ValueError("Номер event_id выходит за диапазон обычных событий задачи.")
         with self._lock, self._transaction():
             row = self._connection.execute(
                 "SELECT created_at, latest_event_id FROM jobs WHERE job_id = ?",
@@ -135,6 +141,8 @@ class SQLiteJobStore:
             self._upsert_events(job_id, normalized_events, updated_at)
             self._prune_events(job_id)
             self._prune_jobs()
+            if before_commit is not None:
+                before_commit()
 
     def load(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -171,9 +179,7 @@ class SQLiteJobStore:
             ).fetchall()
             for row in rows:
                 snapshot = _json_object(str(row["snapshot_json"]), _JOB_SNAPSHOT_LABEL)
-                event_id = max(
-                    int(row["latest_event_id"]), self._latest_stored_event_id(str(row["job_id"]))
-                ) + 1
+                event_id = RECOVERY_EVENT_ID
                 completed_at = max(float(row["updated_at"]), _time_now())
                 terminal_event = {
                     "type": "done",
@@ -343,12 +349,6 @@ class SQLiteJobStore:
             [(job_id, event_id, created_at, _json_text(event)) for event_id, event in events],
         )
 
-    def _latest_stored_event_id(self, job_id: str) -> int:
-        row = self._connection.execute(
-            "SELECT MAX(event_id) AS event_id FROM job_events WHERE job_id=?", (job_id,)
-        ).fetchone()
-        return int(row["event_id"] or 0)
-
     def _prune_events(self, job_id: str) -> None:
         self._connection.execute(
             """
@@ -378,11 +378,10 @@ class SQLiteJobStore:
         self._connection.execute("BEGIN IMMEDIATE")
         try:
             yield
+            self._connection.commit()
         except BaseException:
             self._connection.rollback()
             raise
-        else:
-            self._connection.commit()
 
     def _ensure_open(self) -> None:
         if self._closed:

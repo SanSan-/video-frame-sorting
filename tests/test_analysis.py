@@ -16,6 +16,24 @@ from frame_sorter.models import AnalysisSettings
 from frame_sorter.service import analyze_folder, apply_rename, preview_rename
 
 
+@pytest.mark.parametrize(("step", "order"), [(-1, "0213"), (0, "0123"), (1, "0123")])
+def test_exact_bypass_threshold_for_jpeg(tmp_path: Path, step: int, order: str) -> None:
+    # Нижние четыре строки дают шаг 1/9. При step=0 обход 67/3 равен 3/4 от 268/9.
+    levels = [(0, 0), (28, 44), (0, 0), (49, 77 + step)]
+    for index, (level, bottom) in enumerate(levels):
+        image = Image.new("L", (64, 36), level)
+        image.paste(bottom, (0, 32, 64, 36))
+        image.save(tmp_path / f"F_{index}.jpg", quality=100)
+
+    result = analyze_folder(tmp_path)
+
+    assert result.duplicate_count == int(step < 0)
+    with result.csv_path.open(encoding="utf-8", newline="") as stream:
+        assert [row["source_filename"] for row in csv.DictReader(stream)] == [
+            f"F_{index}.jpg" for index in order
+        ]
+
+
 def test_analysis_creates_two_column_csv_and_groups_return(
     frame_directory: Path, tmp_path: Path
 ) -> None:

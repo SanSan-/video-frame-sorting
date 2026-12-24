@@ -15,14 +15,14 @@ from frame_sorter.io_utils import (
     TransactionRevision,
     completed_transactions,
     metadata_path_for,
-    transaction_kind,
 )
-from frame_sorter.renamer import check_undo_candidate
+from frame_sorter.renamer import check_sort_candidate, check_undo_candidate, transaction_kind
 
 PLAN_CSV_NAME = "frame-sort-plan.csv"
 UNDO_CSV_GLOB = "frame-sort-undo-*.csv"
 UNDO_META_GLOB = "frame-sort-undo-*.meta.json"
 PLAN_ARTIFACT_LABEL = "таблицы сортировки"
+UNDO_ARTIFACT_LABEL = "обратного CSV"
 CACHE_CANDIDATE_DETAIL = "Кандидат кеша найден; полная проверка при запуске."
 
 
@@ -40,7 +40,7 @@ class _ArtifactCandidate:
 
 @dataclass(frozen=True)
 class _TransactionRecord:
-    kind: str
+    kind: str | None
     revision: TransactionRevision
     undo_csv_path: Path
     journal: dict[str, Any]
@@ -97,13 +97,13 @@ def _classify_artifacts(
         plan = None
         if transaction.kind == "sort":
             undo = _candidate_from_transaction(root, transaction, warnings)
-        else:
+        elif transaction.kind == "undo":
             warnings.append(
                 "Последняя завершённая транзакция восстановила исходные имена; "
                 "требуется новый анализ."
             )
     else:
-        _warn_orphan_undo_pairs(root, warnings)
+        _warn_orphan_undo_pairs(root, transaction, warnings)
 
     if transaction is not None and transaction.kind == "undo" and not plan_is_newer:
         warnings.append(
@@ -322,7 +322,7 @@ def _inspect_pair(
     csv_path: Path,
     label: str,
     warnings: list[str],
-    transaction: _TransactionRecord | None = None,
+    journal: dict[str, Any] | None = None,
 ) -> _ArtifactCandidate | None:
     metadata_path = metadata_path_for(csv_path)
     csv_exists = _is_regular_file(csv_path)
@@ -334,30 +334,38 @@ def _inspect_pair(
         warnings.append(f"Неполная пара {label}: отсутствует {missing}.")
         return None
     metadata = _diagnose_metadata(root, metadata_path, warnings)
-    if transaction is not None:
+    if csv_path.name == PLAN_CSV_NAME and metadata and not _valid_sort_pair(csv_path, metadata, warnings):
+        return None
+    if journal is not None:
         if metadata is None:
             return None
         try:
-            check_undo_candidate(csv_path, transaction.journal, metadata)
+            check_undo_candidate(csv_path, journal, metadata)
         except (ValidationError, OSError) as exc:
             warnings.append(f"Обратная пара {csv_path.name} не подтверждена: {exc}")
             return None
-    if (
-        csv_path.name == PLAN_CSV_NAME
-        and metadata is not None
-        and isinstance(metadata.get("algorithm_version"), str)
-        and metadata.get("algorithm_version") != ALGORITHM_VERSION
-    ):
-        warnings.append(
-            f"План {csv_path.name} создан алгоритмом "
-            f"{metadata.get('algorithm_version')!r}; требуется {ALGORITHM_VERSION}."
-        )
-        return None
+
     return _ArtifactCandidate(
         csv_path,
         metadata_path,
         base_transaction_id=metadata.get("base_transaction_id") if metadata else None,
     )
+
+
+def _valid_sort_pair(path: Path, metadata: dict[str, Any], warnings: list[str]) -> bool:
+    version = metadata.get("algorithm_version")
+    if isinstance(version, str) and version != ALGORITHM_VERSION:
+        warnings.append(
+            f"План {path.name} создан алгоритмом {version!r}; требуется {ALGORITHM_VERSION}."
+        )
+        return False
+    if metadata.get("base_transaction_id") and "plan_id" in metadata:
+        try:
+            check_sort_candidate(path, metadata)
+        except (ValidationError, OSError) as exc:
+            warnings.append(f"План {path.name} не подтверждён: {exc}")
+            return False
+    return True
 
 
 def _candidate_from_transaction(
@@ -372,7 +380,7 @@ def _candidate_from_transaction(
             f"Журнал {revision.journal_path.name} указывает неожиданный обратный CSV."
         )
         return None
-    candidate = _inspect_pair(root, expected, "обратного CSV", warnings, transaction)
+    candidate = _inspect_pair(root, expected, UNDO_ARTIFACT_LABEL, warnings, transaction.journal)
     if candidate is None:
         return None
     return _ArtifactCandidate(
@@ -382,18 +390,52 @@ def _candidate_from_transaction(
     )
 
 
-def _warn_orphan_undo_pairs(root: Path, warnings: list[str]) -> None:
+def _warn_orphan_undo_pairs(
+    root: Path,
+    latest: _TransactionRecord | None,
+    warnings: list[str],
+) -> None:
     csv_paths = set(root.glob(UNDO_CSV_GLOB))
     for metadata_path in root.glob(UNDO_META_GLOB):
         csv_name = metadata_path.name.removesuffix(".meta.json") + ".csv"
         csv_paths.add(root / csv_name)
+    if latest is not None:
+        try:
+            _inspect_linked_pairs(root, latest, csv_paths, warnings)
+        except TransactionError as exc:
+            warnings.append(str(exc))
+            return
     for csv_path in sorted(csv_paths, key=_safe_mtime_ns, reverse=True):
-        candidate = _inspect_pair(root, csv_path, "обратного CSV", warnings)
+        candidate = _inspect_pair(root, csv_path, UNDO_ARTIFACT_LABEL, warnings)
         if candidate is not None:
             warnings.append(
                 f"{csv_path.name} проигнорирован: нет соответствующей "
                 "завершённой транзакции сортировки."
             )
+
+
+def _inspect_linked_pairs(
+    root: Path,
+    latest: _TransactionRecord,
+    pending: set[Path],
+    warnings: list[str],
+) -> None:
+    """Отделяет пары завершённых транзакций, не сохраняя все журналы в памяти."""
+    expected = root / f"frame-sort-undo-{latest.revision.transaction_id}.csv"
+    if expected in pending and latest.undo_csv_path == expected:
+        _candidate_from_transaction(root, latest, warnings)
+        pending.remove(expected)
+    if not pending:
+        return
+    for revision, journal in completed_transactions(root):
+        path = root / f"frame-sort-undo-{revision.transaction_id}.csv"
+        if (
+            path in pending
+            and _same_path(journal.get("folder"), root)
+            and _same_path(journal.get("undo_csv_path"), path)
+        ):
+            _inspect_pair(root, path, UNDO_ARTIFACT_LABEL, warnings, journal)
+            pending.remove(path)
 
 
 def _require_complete_pair(csv_path: Path, label: str) -> None:
@@ -465,7 +507,10 @@ def _parse_completed_transaction(
             f"Журнал {journal_path.name} содержит небезопасный путь: {exc}"
         )
         return None
-    return _TransactionRecord(transaction_kind(root, value), revision, undo_csv_path, value)
+    kind = transaction_kind(root, value)
+    if kind is None:
+        warnings.append("Не удалось установить вид операции по неполной истории.")
+    return _TransactionRecord(kind, revision, undo_csv_path, value)
 
 
 def _record_csv_path(

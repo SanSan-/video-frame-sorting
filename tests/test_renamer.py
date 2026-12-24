@@ -74,6 +74,48 @@ def test_apply_rechecks_transaction_after_successful_preview(frame_directory: Pa
 
 
 @pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+def test_rebound_sort_plan_rejected_after_valid_preview(
+    frame_directory: Path, operation
+) -> None:
+    plan = analyze_folder(frame_directory)
+    old = json.loads(plan.metadata_path.read_text(encoding="utf-8"))
+    renamed = apply_rename(frame_directory, plan.csv_path)
+    restored = apply_rename(frame_directory, renamed.undo_csv_path)
+    fresh = analyze_folder(frame_directory)
+    preview_rename(frame_directory, fresh.csv_path)
+    assert fresh.plan_id != old["plan_id"]
+    old["base_transaction_id"] = restored.transaction_id
+    renamer.atomic_write_json(plan.metadata_path, old)
+    before = _rename_files(frame_directory)
+
+    with pytest.raises(ValidationError, match="новый анализ"):
+        operation(frame_directory, plan.csv_path)
+
+    assert _rename_files(frame_directory) == before
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_undo_snapshot_orders_equal_decimal_keys(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, reverse: bool
+) -> None:
+    for path, digit in zip(sorted(frame_directory.glob("*.jpg")), "1١۱߁१১੧૧୧௧౧೧", strict=True):
+        path.rename(frame_directory / f"shot{digit}.jpg")
+    original = content_hashes(frame_directory)
+    plan = analyze_folder(frame_directory)
+    renamed = apply_rename(frame_directory, plan.csv_path)
+
+    def enumerate_targets(items, **options):
+        if isinstance(items, set):
+            items = sorted(items, reverse=reverse)
+        return sorted(items, **options)
+
+    monkeypatch.setattr(renamer, "sorted", enumerate_targets, raising=False)
+    restored = apply_rename(frame_directory, renamed.undo_csv_path)
+    assert content_hashes(frame_directory) == original
+    preview_rename(frame_directory, restored.undo_csv_path)
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
 @pytest.mark.parametrize("after_undo", [False, True], ids=["fresh", "restored"])
 def test_sort_plan_rejects_undo_version(
     frame_directory: Path, operation, after_undo: bool
@@ -656,3 +698,177 @@ def _create_recovery_case(
         },
     )
     return folder, journal_path, originals
+
+
+def _interrupt_after_last_move(folder: Path, csv_path: Path) -> tuple[Path, dict]:
+    def interrupt(event: dict) -> None:
+        if event["phase"] == "phase2" and event["processed"] == event["total"]:
+            raise SystemExit
+
+    with pytest.raises(SystemExit):
+        apply_rename(folder, csv_path, emit_event=interrupt)
+    assert not list(folder.glob(".frame-sort-*.tmp"))
+    path = next(folder.glob(".frame-sort-state/transaction-*.json"))
+    journal = json.loads(path.read_text(encoding="utf-8"))
+    assert journal["status"] == "phase2"
+    assert journal.pop("entry_count") == len(journal["entries"]) > 0
+    return path, journal
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
+def test_recovery_rejects_lost_last_move_after_phase_two(
+    frame_directory: Path, legacy: bool
+) -> None:
+    next(frame_directory.glob("*.jpg")).rename(frame_directory / "кадр.jpg")
+    plan = analyze_folder(frame_directory)
+    path, journal = _interrupt_after_last_move(frame_directory, plan.csv_path)
+    if legacy:
+        del journal["kind"]
+    journal["entries"].pop()
+    renamer.atomic_write_json(path, journal)
+    before = _rename_files(frame_directory)
+
+    with pytest.raises(TransactionError):
+        renamer.recover_transaction(frame_directory)
+
+    assert _rename_files(frame_directory) == before
+    with pytest.raises(TransactionError, match="незавершённая"):
+        analyze_folder(frame_directory)
+    with pytest.raises(TransactionError, match="незавершённая"):
+        apply_rename(frame_directory, plan.csv_path)
+    assert _rename_files(frame_directory) == before
+
+
+@pytest.mark.parametrize("keep_pair", [True, False])
+def test_recovery_legacy_complete_after_phase_two(
+    frame_directory: Path, tmp_path: Path, keep_pair: bool
+) -> None:
+    if not keep_pair:
+        for i, path in enumerate(sorted(frame_directory.glob("*.jpg"))):
+            path.rename(frame_directory / f"кадр {i * 3}.jpg")
+    original = content_hashes(frame_directory)
+    plan = analyze_folder(frame_directory, output_csv=tmp_path / "outside.csv")
+    path, journal = _interrupt_after_last_move(frame_directory, plan.csv_path)
+    del journal["kind"]
+    renamer.atomic_write_json(path, journal)
+    if keep_pair:
+        for source in (plan.csv_path, plan.metadata_path):
+            (frame_directory / source.name).write_bytes(source.read_bytes())
+        plan.csv_path.write_bytes(b"changed outside")
+    else:
+        assert len(journal["entries"]) == len(original)
+        plan.csv_path.unlink()
+        plan.metadata_path.unlink()
+
+    assert renamer.recover_transaction(frame_directory) == path
+
+    assert content_hashes(frame_directory) == original
+    assert not list(frame_directory.glob(".frame-sort-*.tmp"))
+    assert json.loads(path.read_text(encoding="utf-8"))["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["plan_id", "csv", "snapshot", "target", "missing_pair", "missing_csv", "size", "path"],
+)
+def test_recovery_legacy_requires_reliable_evidence(
+    frame_directory: Path, damage: str
+) -> None:
+    plan = analyze_folder(frame_directory)
+    path, journal = _interrupt_after_last_move(frame_directory, plan.csv_path)
+    del journal["kind"]
+    metadata = json.loads(plan.metadata_path.read_text(encoding="utf-8"))
+    if damage == "plan_id":
+        journal["plan_id"] = "another"
+    elif damage == "csv":
+        plan.csv_path.write_bytes(plan.csv_path.read_bytes() + b"\n")
+    elif damage == "snapshot":
+        metadata["snapshot"][0]["size"] += 1
+        renamer.atomic_write_json(plan.metadata_path, metadata)
+    elif damage == "target":
+        metadata["target_names"].reverse()
+        renamer.atomic_write_json(plan.metadata_path, metadata)
+    elif damage == "missing_csv":
+        plan.csv_path.unlink()
+    elif damage == "size":
+        journal["entries"][-1]["size"] += 1
+    elif damage == "path":
+        journal["csv_path"] = "relative.csv"
+    else:
+        plan.csv_path.unlink()
+        plan.metadata_path.unlink()
+        journal["entries"].pop()
+    renamer.atomic_write_json(path, journal)
+    before = _rename_files(frame_directory)
+
+    with pytest.raises(TransactionError):
+        renamer.recover_transaction(frame_directory)
+    assert _rename_files(frame_directory) == before
+
+
+@pytest.mark.parametrize("damage", ["name", "duplicate", "source", "position"])
+def test_recovery_legacy_checks_snapshot_and_csv_bijection(
+    frame_directory: Path, damage: str
+) -> None:
+    plan = analyze_folder(frame_directory)
+    path, journal = _interrupt_after_last_move(frame_directory, plan.csv_path)
+    del journal["kind"]
+    renamer.atomic_write_json(path, journal)
+    metadata = json.loads(plan.metadata_path.read_text(encoding="utf-8"))
+    snapshot = metadata["snapshot"]
+    if damage in {"name", "duplicate"}:
+        snapshot[0]["name"] = "../unsafe.jpg" if damage == "name" else snapshot[1]["name"]
+        metadata["snapshot_sha256"] = renamer.snapshot_digest(snapshot)
+    else:
+        lines = plan.csv_path.read_text(encoding="utf-8").splitlines()
+        lines[1] = "0,missing.jpg" if damage == "source" else lines[2]
+        renamer.atomic_write_text(plan.csv_path, "\n".join(lines) + "\n")
+        metadata["csv_sha256"] = renamer.file_sha256(plan.csv_path)
+    renamer.atomic_write_json(plan.metadata_path, metadata)
+    before = _rename_files(frame_directory)
+
+    with pytest.raises(TransactionError):
+        renamer.recover_transaction(frame_directory)
+    assert _rename_files(frame_directory) == before
+
+
+@pytest.mark.parametrize("link", [None, "csv", "metadata"])
+def test_legacy_recovery_uses_only_local_regular_files(
+    frame_directory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str | None
+) -> None:
+    plan = analyze_folder(frame_directory, output_csv=tmp_path / "external.csv")
+    path, journal = _interrupt_after_last_move(frame_directory, plan.csv_path)
+    assert len(journal["entries"]) < len(content_hashes(frame_directory))
+    del journal["kind"]
+    renamer.atomic_write_json(path, journal)
+    external = {"csv": plan.csv_path, "metadata": plan.metadata_path}
+    if link is not None:
+        for key, source in external.items():
+            destination = frame_directory / source.name
+            if key == link:
+                try:
+                    destination.symlink_to(source)
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) == 1314:
+                        pytest.skip("Windows не разрешила создание символьной ссылки.")
+                    raise
+            else:
+                destination.write_bytes(source.read_bytes())
+    before = _rename_files(frame_directory)
+    original_stat, original_open = Path.stat, Path.open
+
+    def guard_stat(file, *args, **kwargs):
+        assert file not in external.values()
+        return original_stat(file, *args, **kwargs)
+
+    def guard_open(file, *args, **kwargs):
+        assert file not in external.values() and not file.is_symlink()
+        return original_open(file, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", guard_stat)
+        patch.setattr(Path, "open", guard_open)
+        with pytest.raises(TransactionError):
+            renamer.recover_transaction(frame_directory)
+
+    assert _rename_files(frame_directory) == before

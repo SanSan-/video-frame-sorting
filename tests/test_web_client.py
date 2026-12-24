@@ -8,7 +8,10 @@ import pytest
 
 @pytest.mark.parametrize(
     "scenario",
-    ["warnings", "initial", "analyzed", "sorted", "reconnect", "switchJob", "leavePage"],
+    [
+        "warnings", "initial", "analyzed", "sorted", "reconnect", "switchJob", "leavePage",
+        "lateRefreshError", "returnToFirst", "currentRefreshError", "interrupted",
+    ],
 )
 def test_web_client(scenario: str) -> None:
     subprocess.run(

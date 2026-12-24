@@ -35,6 +35,24 @@ def cli_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         logger.setLevel(level)
 
 
+def test_analyze_pixel_limit_is_input_error(
+    frame_directory: Path, cli_log: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from PIL import Image
+
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 3000)
+    original = content_hashes(frame_directory)
+
+    assert main(["analyze", "--folder", str(frame_directory)]) == 1
+
+    log = cli_log.read_text(encoding="utf-8")
+    captured = capsys.readouterr()
+    assert "пиксел" in log and min(original) in log
+    assert "Traceback" not in log + captured.out + captured.err
+    assert content_hashes(frame_directory) == original
+    assert not list(frame_directory.glob("frame-sort-plan.*"))
+
+
 @pytest.fixture
 def cli_plan(
     frame_directory: Path,
@@ -210,3 +228,27 @@ def test_cli_parses_custom_video_paths(tmp_path: Path) -> None:
     assert arguments.command == "rebuild"
     assert arguments.original_video == tmp_path / "source.mp4"
     assert arguments.output_video == tmp_path / "result.mp4"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_rebuild_rejects_dangling_output(
+    frame_directory: Path, cli_log: Path, dangling_output, explicit: bool, monkeypatch
+) -> None:
+    from frame_sorter import video
+
+    parent = frame_directory.parent
+    original = parent / f"{frame_directory.name}.mp4"
+    original.write_bytes(b"source")
+    name = "requested.mp4" if explicit else f"{frame_directory.name}_sorted.mp4"
+    output = parent / name
+    destination = dangling_output(output)
+    monkeypatch.setattr(video, "_resolve_tool", lambda tool: pytest.fail(f"Запрошен {tool}"))
+    args = ["rebuild", "--folder", str(frame_directory)]
+    if explicit:
+        args.extend(["--output-video", str(output)])
+
+    assert main(args) == 1
+
+    assert "уже существует" in cli_log.read_text(encoding="utf-8")
+    assert output.is_symlink() and not destination.exists()
+    assert original.read_bytes() == b"source"

@@ -99,13 +99,15 @@ def analyze_frames(
         match.acceptance_mode == "strict-known-lag" for match in matches
     )
     snapshot = frame_snapshot(sequence, content_hashes)
-    plan_id = _plan_id(active_settings, snapshot, order, sequence.base_transaction_id)
+    snapshot_sha256 = snapshot_digest(snapshot)
+    plan_id = sort_plan_id(active_settings, snapshot_sha256, order, sequence.base_transaction_id)
     _publish_plan(
         sequence,
         csv_path,
         metadata_path,
         active_settings,
         snapshot,
+        snapshot_sha256,
         plan_id,
         order,
         matches,
@@ -175,6 +177,10 @@ def _load_features(
                 thumbnails[position] = np.asarray(thumbnail, dtype=np.uint8)
                 hash_pixels = np.asarray(hash_image, dtype=np.uint8)
                 hashes[position] = (hash_pixels[:, 1:] > hash_pixels[:, :-1]).reshape(-1)
+        except Image.DecompressionBombError as exc:
+            raise ValidationError(
+                f"Не удалось декодировать {frame.name}: превышен предел числа пикселей."
+            ) from exc
         except (OSError, ValueError) as exc:
             raise ValidationError(f"Не удалось декодировать {frame.name}: {exc}") from exc
         if (position + 1) % 128 == 0 or position + 1 == count:
@@ -292,9 +298,12 @@ def _evaluate_disruptive_return(
     if not jumps_are_disruptive:
         return None, False
 
-    context_is_smooth = bypass_jump < settings.bypass_ratio * min(
-        left_jump,
-        right_jump,
+    # Возвращаемся к целым суммам, чтобы округление средних не нарушило строгое неравенство.
+    area = thumbnails[index].size
+    numerator, denominator = settings.bypass_ratio.as_integer_ratio()
+    context_is_smooth = (
+        denominator * round(bypass_jump * area)
+        < numerator * round(min(left_jump, right_jump) * area)
     )
     strict_known_lag = (
         index - source_index in settings.strict_return_lags
@@ -402,6 +411,7 @@ def _publish_plan(
     metadata_path: Path,
     settings: AnalysisSettings,
     snapshot: list[dict[str, int | str]],
+    snapshot_sha256: str,
     plan_id: str,
     order: list[int],
     matches: list[DuplicateMatch],
@@ -426,7 +436,7 @@ def _publish_plan(
         "target_names": list(sequence.target_names),
         "frame_count": len(sequence.frames),
         "csv_sha256": hashlib.sha256(csv_text.encode("utf-8")).hexdigest(),
-        "snapshot_sha256": snapshot_digest(snapshot),
+        "snapshot_sha256": snapshot_sha256,
         "snapshot": snapshot,
         "settings": settings.to_dict(),
         "summary": {
@@ -465,17 +475,18 @@ def _resolve_output_path(
     return path
 
 
-def _plan_id(
+def sort_plan_id(
     settings: AnalysisSettings,
-    snapshot: list[dict[str, int | str]],
+    snapshot_sha256: str,
     order: list[int],
     base_transaction_id: str | None,
 ) -> str:
+    """Связывает сортировку со снимком, порядком кадров и поколением каталога."""
     payload = {
         "algorithm_version": ALGORITHM_VERSION,
         "base_transaction_id": base_transaction_id,
         "settings": settings.to_dict(),
-        "snapshot_sha256": snapshot_digest(snapshot),
+        "snapshot_sha256": snapshot_sha256,
         "order": order,
     }
     encoded = json.dumps(

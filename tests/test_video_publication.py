@@ -26,13 +26,13 @@ def _receive(channel: Connection) -> Any:
 
 def _publish(folder: Path, output: Path, content: bytes, channel: Connection) -> None:
     probe = _probe_payload(["0.000", "0.040"], duration="0.080", audio=False)
-    exists = Path.exists
+    occupied = video.output_name_occupied
 
     def wait_after_check(path: Path) -> bool:
-        present = exists(path)
+        present = occupied(path)
         if path == output:
             # Вернём уже полученный ответ, даже если другой процесс успел занять путь.
-            patches.setattr(Path, "exists", exists)
+            patches.setattr(video, "output_name_occupied", occupied)
             channel.send(("checked", present))
             command = _receive(channel)
             assert command == "publish"
@@ -46,7 +46,7 @@ def _publish(folder: Path, output: Path, content: bytes, channel: Connection) ->
         assert Path(command[0]).stem == "ffprobe"
         if path.name.endswith(".building.mp4"):
             assert path.read_bytes() == content
-            patches.setattr(Path, "exists", wait_after_check)
+            patches.setattr(video, "output_name_occupied", wait_after_check)
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(probe), stderr="")
 
     with channel, pytest.MonkeyPatch.context() as patches:
@@ -80,9 +80,9 @@ def _publisher(folder: Path, output: Path, content: bytes) -> Iterator[Connectio
             worker.close()
 
 
-@pytest.mark.parametrize("external_writer", [False, True])
+@pytest.mark.parametrize("external_writer", [None, "file", "link"])
 def test_concurrent_publication_never_replaces_existing_mp4(
-    tmp_path: Path, external_writer: bool
+    tmp_path: Path, external_writer: str | None, dangling_output
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
@@ -99,7 +99,10 @@ def test_concurrent_publication_never_replaces_existing_mp4(
     ):
         checks = [_receive(channel) for channel in (first, second)]
         assert checks == [("checked", False), ("checked", False)]
-        if external_writer:
+        if external_writer == "link":
+            destination = dangling_output(output)
+            target = output.readlink()
+        elif external_writer == "file":
             with output.open("xb") as stream:
                 stream.write(b"external")
         for channel in (first, second):
@@ -110,13 +113,19 @@ def test_concurrent_publication_never_replaces_existing_mp4(
     errors = [value for status, value in results if status == "rejected"]
     assert len(winners) == (0 if external_writer else 1), results
     assert len(errors) == 2 - len(winners)
-    assert output.read_bytes() == (b"external" if external_writer else winners[0])
+    expected = {folder, original, output}
+    if external_writer == "link":
+        assert output.is_symlink() and output.readlink() == target
+        assert not destination.exists()
+        expected.add(destination.parent)
+    else:
+        assert output.read_bytes() == (b"external" if external_writer else winners[0])
     for message in errors:
         assert str(output) in message
         assert "не будет перезаписан" in message or "уже существует" in message
     assert {path.name: path.read_bytes() for path in folder.iterdir()} == frames
     assert original.read_bytes() == b"source"
-    assert set(tmp_path.iterdir()) == {folder, original, output}
+    assert set(tmp_path.iterdir()) == expected
 
 
 @pytest.mark.parametrize("occupied", [False, True])
@@ -168,3 +177,17 @@ def test_unsupported_hard_links_never_trigger_unsafe_replacement(
         assert output.read_bytes() == b"external"
     else:
         assert not output.exists()
+
+
+def test_unreadable_output_entry_is_not_free(tmp_path: Path, monkeypatch) -> None:
+    output = tmp_path / "requested.mp4"
+    lstat = Path.lstat
+
+    def deny(path):
+        if path == output:
+            raise PermissionError("Отказано в доступе")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", deny)
+    with pytest.raises(video.ValidationError, match="проверить"):
+        video._resolve_output_video(tmp_path, tmp_path / "source.mp4", output)

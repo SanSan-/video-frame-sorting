@@ -24,9 +24,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from frame_sorter import __version__
-from frame_sorter.io_utils import PlanExpectation
+from frame_sorter.exceptions import ValidationError
+from frame_sorter.io_utils import PlanExpectation, output_name_occupied, resolve_output_name
 from frame_sorter.logging_utils import WEB_RUNTIME_LOGGING_ENV, setup_web_logging
-from frame_sorter.web.job_store import DEFAULT_MAX_LOG_LINES, JobLog, SQLiteJobStore
+from frame_sorter.web.job_store import (
+    DEFAULT_MAX_LOG_LINES,
+    RECOVERY_EVENT_ID,
+    JobLog,
+    SQLiteJobStore,
+)
 from frame_sorter.web.picker import PickerError, pick_directory, pick_video as pick_video_path
 from frame_sorter.web.workflow import (
     WorkflowArtifactError,
@@ -324,9 +330,12 @@ def rebuild(payload: RebuildRequest) -> dict[str, Any]:
     except WorkflowArtifactError as exc:
         raise HTTPException(409, str(exc)) from exc
     original_video = _optional_source_video(payload.original_video)
-    output_video = _optional_output_video(payload.output_video)
-    if output_video is not None and output_video.exists():
-        raise HTTPException(409, f"Выходной файл уже существует: {output_video}")
+    try:
+        output_video = _optional_output_video(payload.output_video)
+        if output_video is not None and output_name_occupied(output_video):
+            raise HTTPException(409, f"Выходной файл уже существует: {output_video}")
+    except ValidationError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return _start_job(
         "rebuild",
         folder,
@@ -430,23 +439,18 @@ def _start_job(
         }
         task["logs"].append(task["message"])
         worker = threading.Thread(
-            target=target,
-            args=(job_id, folder, *arguments),
+            target=_run_registered_job,
+            args=(job_id, target, folder, *arguments),
             name=f"frame-sorter-{kind}-{job_id[:8]}",
             daemon=False,
         )
-        _record_events_locked(
-            task,
-            [_job_event(task), {"type": "log", "message": task["message"]}],
-            strict=True,
+        recorded = _append_events_locked(
+            task, [_job_event(task), {"type": "log", "message": task["message"]}],
         )
-        try:
+        if _job_store is None:
             worker.start()
-        except Exception:
-            if _job_store is not None:
-                _job_store.delete(job_id)
-            raise
-        # Поток обновляет задачу под той же блокировкой и увидит её после регистрации.
+        else:
+            _job_store.save(_job_snapshot(task), recorded, before_commit=worker.start)
         _prune_jobs_locked()
         _jobs[job_id] = task
         _job_conditions[job_id] = threading.Condition(_state_lock)
@@ -455,6 +459,16 @@ def _start_job(
         _last_job_id = job_id
         logger.info("Задача %s поставлена в очередь: операция=%s.", job_id, kind)
         return _job_snapshot(task)
+
+
+def _run_registered_job(
+    job_id: str, target: Any, folder: Path, *arguments: Path | PlanExpectation | None,
+) -> None:
+    # При отказе фиксации поток уже запущен, но задачу в памяти не зарегистрируют.
+    with _state_lock:
+        if _workers.get(job_id) is not threading.current_thread():
+            return
+    target(job_id, folder, *arguments)
 
 
 def _run_analysis(job_id: str, folder: Path, output_csv: Path | None) -> None:
@@ -534,7 +548,7 @@ def _run_rebuild(
     try:
         if undo_csv is None:
             raise ValueError("Не указан подтверждающий undo CSV.")
-        if output_video is not None and output_video.exists():
+        if output_video is not None and output_name_occupied(output_video):
             raise FileExistsError(f"Выходной файл уже существует: {output_video}")
         _update_job(
             job_id,
@@ -764,21 +778,27 @@ def _job_event(task: Mapping[str, Any], *, event_type: str = "job") -> dict[str,
     return event
 
 
+def _append_events_locked(
+    task: dict[str, Any], events: Iterable[Mapping[str, Any]],
+) -> list[tuple[int, dict[str, Any]]]:
+    first_id = int(task["latest_event_id"]) + 1
+    recorded = [
+        (event_id, json.loads(json.dumps(dict(event), ensure_ascii=False, default=str)))
+        for event_id, event in enumerate(events, start=first_id)
+    ]
+    if recorded:
+        last_id = recorded[-1][0]
+        if last_id >= RECOVERY_EVENT_ID:
+            raise OverflowError("Исчерпаны номера событий задачи.")
+        task["latest_event_id"] = last_id
+        task["events"].extend(recorded)
+    return recorded
+
+
 def _record_events_locked(
-    task: dict[str, Any],
-    events: Iterable[Mapping[str, Any]],
-    *,
-    strict: bool = False,
+    task: dict[str, Any], events: Iterable[Mapping[str, Any]],
 ) -> None:
-    recorded: list[tuple[int, dict[str, Any]]] = []
-    for event in events:
-        normalized = json.loads(
-            json.dumps(dict(event), ensure_ascii=False, default=str)
-        )
-        event_id = int(task["latest_event_id"]) + 1
-        task["latest_event_id"] = event_id
-        task["events"].append((event_id, normalized))
-        recorded.append((event_id, normalized))
+    recorded = _append_events_locked(task, events)
     store = _job_store
     if store is not None:
         try:
@@ -788,8 +808,6 @@ def _record_events_locked(
             logger.exception(
                 "Не удалось сохранить состояние задачи %s.", task["job_id"]
             )
-            if strict:
-                raise
     condition = _job_conditions.get(str(task["job_id"]))
     if condition is not None:
         condition.notify_all()
@@ -1067,7 +1085,7 @@ def _optional_source_video(raw: str | None) -> Path | None:
 def _optional_output_video(raw: str | None) -> Path | None:
     if not raw or not raw.strip():
         return None
-    path = Path(raw).expanduser().resolve(strict=False)
+    path = resolve_output_name(Path(raw).expanduser())
     if path.suffix.casefold() != ".mp4":
         raise HTTPException(400, "Выходной файл должен иметь расширение .mp4.")
     if not path.parent.is_dir():

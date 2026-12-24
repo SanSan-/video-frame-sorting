@@ -14,20 +14,21 @@ from typing import Any, Callable, NoReturn
 
 from filelock import FileLock, Timeout
 
-from frame_sorter.analysis import ALGORITHM_VERSION
+from frame_sorter.analysis import ALGORITHM_VERSION, sort_plan_id
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.io_utils import (
     STATE_DIRECTORY_NAME,
+    SUPPORTED_EXTENSIONS,
     PlanExpectation,
     atomic_write_json,
     atomic_write_text,
+    completed_transactions,
     file_sha256,
     frame_content_hashes,
     frame_snapshot,
     metadata_path_for,
     natural_name_key,
     snapshot_digest,
-    transaction_kind,
     validate_frames_directory,
 )
 from frame_sorter.models import AnalysisSettings, FrameSequence, RenamePreview, RenameResult
@@ -353,9 +354,30 @@ def _validated_plan(
     metadata = _validated_metadata(sequence, plan_path, csv_bytes)
     target_names = _validated_target_names(metadata, len(sequence.frames))
     plan = _validated_csv_plan(sequence, csv_bytes, target_names)
+    if metadata["naming_mode"] != UNDO_NAMING_MODE:
+        _check_sort_identity(metadata, [source for source, _ in plan])
     if expected is not None:
         _check_expected_plan(sequence, plan_path, expected, metadata, plan)
     return sequence, plan, metadata
+
+
+def check_sort_candidate(path: Path, metadata: dict[str, Any]) -> None:
+    """Проверяет привязку повторного анализа по местной паре без чтения JPEG."""
+    rows = sorted(_read_csv_rows(path.read_bytes()))
+    _check_sort_identity(metadata, [source for _, source in rows])
+
+
+def _check_sort_identity(metadata: dict[str, Any], sources: list[str]) -> None:
+    try:
+        indices = {item["name"]: i for i, item in enumerate(metadata["snapshot"])}
+        order = [indices[source] for source in sources]
+        plan_id = sort_plan_id(
+            AnalysisSettings(), metadata["snapshot_sha256"], order, metadata["base_transaction_id"]
+        )
+    except (KeyError, TypeError, UnicodeError) as exc:
+        raise ValidationError("Неполные данные плана. Выполните новый анализ.") from exc
+    if plan_id != metadata["plan_id"]:
+        raise ValidationError("Идентификатор плана не совпадает. Выполните новый анализ.")
 
 
 def _check_expected_plan(
@@ -385,6 +407,79 @@ def _check_expected_plan(
     ):
         raise ValidationError("Журнал не подтверждает последнюю сортировку.")
     _check_undo_binding(journal, metadata, plan)
+
+
+def transaction_kind(folder: Path, data: dict[str, Any]) -> str | None:
+    """Для прежнего журнала ищет входной план только среди местных артефактов."""
+    if "kind" in data:
+        return data["kind"]
+    source = data.get("csv_path")
+    if not isinstance(source, str) or not Path(source).is_absolute():
+        raise TransactionError("Журнал не содержит путь применённого плана.")
+    path = Path(source)
+    plan_id = data.get("plan_id")
+    if "plan_id" not in data and path.parent == folder and path.name.startswith("frame-sort-undo-"):
+        return "undo"
+    if "plan_id" not in data and path == folder / "frame-sort-plan.csv":
+        return _kind_from_history(folder, data["transaction_id"], None)
+    if not isinstance(plan_id, str) or not plan_id:
+        raise TransactionError("Не удалось установить вид операции по прежнему журналу.")
+    kind = _kind_from_local_plan(path, plan_id) if path.parent == folder else None
+    return kind or _kind_from_history(folder, data["transaction_id"], plan_id)
+
+
+def _kind_from_local_plan(path: Path, plan_id: str) -> str | None:
+    metadata = _local_plan_metadata(path)
+    if metadata.get("plan_id") != plan_id:
+        return None
+    if metadata.get("algorithm_version") == UNDO_VERSION:
+        return "undo"
+    if metadata.get("naming_mode") in ("generated-frame-pattern", "preserved-numeric-pattern"):
+        return "sort"
+    return None
+
+
+def _kind_from_history(folder: Path, transaction_id: str, plan_id: str | None) -> str | None:
+    """Сопоставляет удалённый или внешний входной план с прежними обратными парами."""
+    complete = True
+    for revision, previous in completed_transactions(folder):
+        if revision.transaction_id == transaction_id:
+            continue
+        if plan_id is None:
+            return None
+        undo_id = previous.get("undo_plan_id")
+        if undo_id is None:
+            undo_id = _legacy_undo_id(folder, previous)
+        if undo_id == plan_id:
+            return "undo"
+        if not isinstance(undo_id, str) or not undo_id:
+            complete = False
+    return "sort" if complete else None
+
+
+def _legacy_undo_id(folder: Path, journal: dict[str, Any]) -> str | None:
+    """Учитывает только обратную пару, которую подтверждает её собственный журнал."""
+    path = folder / f"frame-sort-undo-{journal['transaction_id']}.csv"
+    if journal.get("folder") != str(folder) or journal.get("undo_csv_path") != str(path):
+        return None
+    metadata = _local_plan_metadata(path)
+    if metadata.get("folder") != str(folder):
+        return None
+    try:
+        check_undo_candidate(path, journal, metadata)
+    except (ValidationError, OSError):
+        return None
+    return metadata["plan_id"]
+
+
+def _local_plan_metadata(path: Path) -> dict[str, Any]:
+    metadata = metadata_path_for(path)
+    if path.is_symlink() or not path.is_file() or metadata.is_symlink() or not metadata.is_file():
+        return {}
+    try:
+        return _read_json(metadata)
+    except ValidationError:
+        return {}
 
 
 def check_undo_candidate(path: Path, journal: dict[str, Any], metadata: dict[str, Any]) -> None:
@@ -497,7 +592,7 @@ def _safe_jpeg_name(name: object) -> bool:
         length = len(name.encode("utf-16-le")) // 2
     except UnicodeError:
         return False
-    return path.name == name and length <= 255 and path.suffix.casefold() in {".jpg", ".jpeg"}
+    return path.name == name and length <= 255 and path.suffix.casefold() in SUPPORTED_EXTENSIONS
 
 
 def _validated_target_names(
@@ -641,7 +736,7 @@ def _verify_targets(
     original = {item["name"]: item for item in snapshot}
     expected = {target: original[source] for source, target in plan}
     actual = {
-        path.name for path in folder.iterdir() if path.suffix.casefold() in {".jpg", ".jpeg"}
+        path.name for path in folder.iterdir() if path.suffix.casefold() in SUPPORTED_EXTENSIONS
     }
     if actual != expected.keys():
         raise TransactionError("Набор итоговых JPEG отличается от плана.")
@@ -749,6 +844,10 @@ def _check_journal_entry(raw: Any, temporary: str) -> None:
     for key in ("source", "target"):
         if not _safe_jpeg_name(raw.get(key)):
             raise TransactionError("Журнал содержит небезопасное имя файла.")
+    _check_file_fingerprint(raw)
+
+
+def _check_file_fingerprint(raw: dict[str, Any]) -> None:
     size = raw.get("size")
     digest = raw.get("sha256")
     if not isinstance(size, int) or isinstance(size, bool) or size < 0:
@@ -757,6 +856,109 @@ def _check_journal_entry(raw: Any, temporary: str) -> None:
         digit not in "0123456789abcdef" for digit in digest
     ):
         raise TransactionError("В журнале отсутствует или повреждён SHA-256 файла.")
+
+
+def _legacy_snapshot(
+    journal: dict[str, Any], metadata: dict[str, Any], csv_bytes: bytes
+) -> dict[str, dict[str, Any]]:
+    """Проверяет снимок на момент создания плана, когда исходные имена ещё были на месте."""
+    snapshot = metadata.get("snapshot")
+    plan_id = journal.get("plan_id")
+    if (
+        not isinstance(plan_id, str)
+        or not plan_id
+        or metadata.get("plan_id") != plan_id
+        or metadata.get("folder") != journal["folder"]
+        or metadata.get("schema_version") != 1
+        or metadata.get("csv_sha256") != hashlib.sha256(csv_bytes).hexdigest()
+        or not isinstance(snapshot, list)
+        or not snapshot
+        or metadata.get("frame_count") != len(snapshot)
+        or metadata.get("snapshot_sha256") != snapshot_digest(snapshot)
+    ):
+        raise TransactionError("Исходный план не подтверждает журнал восстановления.")
+    files = {}
+    for item in snapshot:
+        if not isinstance(item, dict) or not _safe_jpeg_name(item.get("name")):
+            raise TransactionError("В исходном снимке повреждено имя файла.")
+        _check_file_fingerprint(item)
+        files[item["name"]] = item
+    if len({name.casefold() for name in files}) != len(snapshot):
+        raise TransactionError("В исходном снимке повторяются имена файлов.")
+    return files
+
+
+def _local_recovery_pair(folder: Path, value: Any) -> tuple[Path, Path] | None:
+    """Из журнала берёт только имя, оба пути выбирает среди файлов каталога кадров."""
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise TransactionError("Журнал содержит некорректный путь к исходному CSV.")
+    name = Path(value).name
+    if Path(name).suffix.casefold() != ".csv":
+        raise TransactionError("Путь в журнале не соответствует исходному CSV.")
+    names = (name, metadata_path_for(Path(name)).name)
+    found = {file.name: file for file in folder.iterdir() if file.name in names}
+    if not found:
+        return None
+    if len(found) != 2 or any(file.is_symlink() or not file.is_file() for file in found.values()):
+        raise TransactionError("Для восстановления нужны местные CSV и метаданные без ссылок.")
+    return found[names[0]], found[names[1]]
+
+
+def _legacy_unchanged_files(
+    folder: Path, journal: dict[str, Any], entries: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Сверяет весь набор переносов с прежним планом и возвращает кадры без смены имени."""
+    if "csv_path" not in journal:
+        return {}
+    pair = _local_recovery_pair(folder, journal["csv_path"])
+    if pair is None:
+        return {}
+    csv_bytes = pair[0].read_bytes()
+    metadata = _read_json(pair[1])
+    files = _legacy_snapshot(journal, metadata, csv_bytes)
+    targets = _validated_target_names(metadata, len(files))
+    rows = _read_csv_rows(csv_bytes)
+    if (
+        len(rows) != len(files)
+        or {position for position, _ in rows} != set(range(len(files)))
+        or {name for _, name in rows} != files.keys()
+    ):
+        raise TransactionError("Исходный CSV не соответствует снимку каталога.")
+    changes = {name: targets[i] for i, name in rows if name != targets[i]}
+    if changes != {entry["source"]: entry["target"] for entry in entries}:
+        raise TransactionError("Журнал не содержит полный набор перемещений исходного плана.")
+    for entry in entries:
+        item = files.pop(entry["source"])
+        if entry["size"] != item["size"] or entry["sha256"] != item["sha256"]:
+            raise TransactionError("Запись журнала не соответствует исходному снимку.")
+    return files
+
+
+def _check_legacy_recovery(
+    folder: Path, journal: dict[str, Any], entries: list[dict[str, Any]]
+) -> None:
+    """Без счётчика нужно объяснить расположение каждого JPEG до начала отката."""
+    try:
+        expected = _legacy_unchanged_files(folder, journal, entries)
+    except (OSError, ValueError, ValidationError) as exc:
+        raise TransactionError(f"Не удалось проверить исходный план восстановления: {exc}") from exc
+    role = "target" if journal["status"] in TARGET_ROLLBACK_PHASES else "source"
+    for entry in entries:
+        temporary = entry["temporary_path"]
+        if temporary.exists():
+            _verify_journal_file(temporary, entry)
+        else:
+            expected[entry[role]] = entry
+    actual = {
+        path.name for path in folder.iterdir() if path.suffix.casefold() in SUPPORTED_EXTENSIONS
+    }
+    if actual != expected.keys() or not (entries or expected):
+        raise TransactionError(
+            "Неполный журнал не подтверждает состав файлов транзакции. "
+            "Проверьте наличие исходного CSV и его метаданных в каталоге кадров."
+        )
+    for name, fingerprint in expected.items():
+        _verify_journal_file(folder / name, fingerprint)
 
 
 def _journal_entries(folder: Path, journal: dict[str, Any]) -> list[dict[str, Any]]:
@@ -774,8 +976,9 @@ def _journal_entries(folder: Path, journal: dict[str, Any]) -> list[dict[str, An
     raw_entries = journal.get("entries")
     if not isinstance(raw_entries, list):
         raise TransactionError("Журнал не содержит список операций.")
-    count = journal.get("entry_count", len(raw_entries))
-    if type(count) is not int or count != len(raw_entries):
+    count = journal.get("entry_count")
+    legacy = "entry_count" not in journal and "kind" not in journal
+    if not legacy and (type(count) is not int or count != len(raw_entries)):
         raise TransactionError("Число операций в журнале не соответствует записям.")
     for index, raw in enumerate(raw_entries):
         _check_journal_entry(raw, f".frame-sort-{transaction_id}-{index:08d}.tmp")
@@ -788,9 +991,11 @@ def _journal_entries(folder: Path, journal: dict[str, Any]) -> list[dict[str, An
             }
         )
     for field in ("source", "target"):
-        if len({entry[field].casefold() for entry in entries}) != count:
+        if len({entry[field].casefold() for entry in entries}) != len(entries):
             raise TransactionError("Журнал содержит повторные имена файлов.")
     _check_temporary_files(folder, transaction_id, {e["temporary"].casefold() for e in entries})
+    if legacy:
+        _check_legacy_recovery(folder, journal, entries)
     return entries
 
 

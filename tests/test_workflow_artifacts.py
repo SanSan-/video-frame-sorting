@@ -158,6 +158,70 @@ def test_undo_pair_without_journal_is_ignored(
     assert any("нет соответствующей" in item for item in workflow["warnings"])
 
 
+@pytest.mark.parametrize("sort_count", [1, 3])
+def test_reanalysis_recognizes_completed_undo_pairs(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, sort_count: int
+) -> None:
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    for _ in range(sort_count):
+        apply_rename(folder, analyze_folder(folder).csv_path)
+    plan = analyze_folder(folder)
+    original_open = Path.open
+    journal_reads = 0
+
+    def open_local(path: Path, *args, **kwargs):
+        nonlocal journal_reads
+        assert path.is_relative_to(folder)
+        assert path.suffix.casefold() not in {".jpg", ".jpeg"}
+        if path.name.startswith("transaction-"):
+            journal_reads += 1
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_local)
+    workflow = inspect_folder_artifacts(folder)
+
+    assert workflow["actions"] == {
+        "analyze": False, "rename": True, "undo": False, "rebuild": False,
+    }
+    assert workflow["artifacts"]["plan_csv"] == str(plan.csv_path)
+    assert workflow["artifacts"]["undo_csv"] is None
+    assert workflow["warnings"] == []
+    assert journal_reads <= 2 * sort_count
+
+
+@pytest.mark.parametrize("damage", ["csv", "journal"])
+def test_reanalysis_reports_only_unconfirmed_undo_pairs(frame_directory: Path, damage: str) -> None:
+    from frame_sorter.io_utils import atomic_write_json
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    older = apply_rename(folder, analyze_folder(folder).csv_path)
+    latest = apply_rename(folder, analyze_folder(folder).csv_path)
+    analyze_folder(folder)
+    orphan = _write_pair(folder, "frame-sort-undo-orphan")
+    partial = _write_pair(folder, "frame-sort-undo-partial")
+    partial.unlink()
+    damaged = latest.undo_csv_path
+    if damage == "csv":
+        damaged.write_bytes(damaged.read_bytes() + b"\n")
+    else:
+        journal = json.loads(latest.journal_path.read_text(encoding="utf-8"))
+        journal["undo_csv_path"] = str(older.undo_csv_path)
+        atomic_write_json(latest.journal_path, journal)
+
+    workflow = inspect_folder_artifacts(folder)
+
+    assert workflow["actions"]["rename"]
+    warnings = workflow["warnings"]
+    assert all(older.undo_csv_path.name not in item for item in warnings)
+    assert any(orphan.name in item and "нет соответствующей" in item for item in warnings)
+    assert any(partial.name in item and "Неполная пара" in item for item in warnings)
+    reason = "не подтверждена" if damage == "csv" else "нет соответствующей"
+    assert any(damaged.name in item and reason in item for item in warnings)
+
+
 def test_partial_pairs_do_not_unlock_actions(tmp_path: Path) -> None:
     folder = _folder(tmp_path)
     (folder / "frame-sort-plan.csv").write_text("csv", encoding="utf-8", newline="")
@@ -468,3 +532,81 @@ def _write_completed_journal(
         newline="",
     )
     return journal
+
+
+@pytest.mark.parametrize("damage", ["missing", "foreign", "hash", "mapping", "path", "folder"])
+def test_legacy_history_requires_a_verified_local_undo_pair(
+    frame_directory: Path, damage: str
+) -> None:
+    from frame_sorter.io_utils import atomic_write_json, metadata_path_for
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    renamed = apply_rename(folder, analyze_folder(folder).csv_path)
+    restore = folder / "restore.csv"
+    pair = renamed.undo_csv_path
+    meta = metadata_path_for(pair)
+    copyfile(pair, restore)
+    copyfile(meta, metadata_path_for(restore))
+    restored = apply_rename(folder, restore)
+    restore.unlink()
+    metadata_path_for(restore).unlink()
+    for journal in (renamed.journal_path, restored.journal_path):
+        data = json.loads(journal.read_text(encoding="utf-8"))
+        del data["kind"], data["undo_plan_id"]
+        if journal == renamed.journal_path and damage == "path":
+            data["undo_csv_path"] = str(folder.parent / pair.name)
+        atomic_write_json(journal, data)
+    if damage in {"missing", "foreign"}:
+        if damage == "missing":
+            pair.unlink()
+        else:
+            copyfile(restored.undo_csv_path, pair)
+        copyfile(metadata_path_for(restored.undo_csv_path), meta)
+    elif damage == "hash":
+        pair.write_bytes(pair.read_bytes() + b"\n")
+    elif damage in {"mapping", "folder"}:
+        metadata = json.loads(meta.read_text(encoding="utf-8"))
+        if damage == "mapping":
+            metadata["target_names"].reverse()
+        else:
+            metadata["folder"] = str(folder.parent)
+        atomic_write_json(meta, metadata)
+
+    workflow = inspect_folder_artifacts(folder)
+    assert workflow["actions"] == {
+        "analyze": True, "rename": False, "undo": False, "rebuild": False,
+    }
+    assert any("неполной истории" in notice for notice in workflow["warnings"])
+    with pytest.raises(WorkflowArtifactError):
+        require_undo_cache(folder)
+    with pytest.raises(WorkflowArtifactError):
+        require_rebuild_cache(folder)
+
+
+def test_legacy_external_sort_uses_only_verified_local_history(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from frame_sorter.io_utils import atomic_write_json
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    restored = apply_rename(folder, first.undo_csv_path)
+    external = folder.parent / "external.csv"
+    latest = apply_rename(folder, analyze_folder(folder, output_csv=external).csv_path)
+    for result in (first, restored, latest):
+        data = json.loads(result.journal_path.read_text(encoding="utf-8"))
+        del data["kind"], data["undo_plan_id"]
+        atomic_write_json(result.journal_path, data)
+    original_open = Path.open
+
+    def open_local(path: Path, *args, **kwargs):
+        assert path.is_relative_to(folder)
+        assert path.suffix.casefold() not in {".jpg", ".jpeg"}
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_local)
+    actions = inspect_folder_artifacts(folder)["actions"]
+    assert actions["undo"] and actions["rebuild"]
+    assert require_undo_cache(folder) == require_rebuild_cache(folder) == latest.undo_csv_path

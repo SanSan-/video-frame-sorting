@@ -54,7 +54,7 @@ def _probe_payload(
     return {
         "streams": streams,
         "frames": frames,
-        "format": {"duration": duration},
+        "format": {"duration": duration, "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
     }
 
 
@@ -88,6 +88,27 @@ def _stub_media_tools(
     return commands
 
 
+@pytest.mark.parametrize("format_name", ["matroska,webm", "notmp4", "", None])
+def test_rejects_unconfirmed_mp4_before_audio_selection(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, format_name: str | None
+) -> None:
+    source = frame_directory.parent / "source.mp4"
+    source.write_bytes(b"source")
+    output = source.with_name("output.mp4")
+    payload = _probe_payload(["0"] * 12, duration="1", audio=True)
+    if format_name is None:
+        del payload["format"]["format_name"]
+    else:
+        payload["format"]["format_name"] = format_name
+    commands = _stub_media_tools(monkeypatch, payload, payload)
+
+    with pytest.raises(video.VideoRebuildError, match="MP4/MOV"):
+        video.rebuild_video(frame_directory, source, output)
+
+    assert len(commands) == 1 and "-show_format" in commands[0]
+    assert not output.exists()
+
+
 def test_rebuild_uses_natural_order_and_publishes_verified_mp4(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -110,6 +131,11 @@ def test_rebuild_uses_natural_order_and_publishes_verified_mp4(
         audio=True,
         last_duration="0.038",
     )
+    source_payload["format"]["start_time"] = "10"
+    for payload, pts in ((source_payload, "10"), (output_payload, "0")):
+        payload["frames"].append(
+            {"media_type": "audio", "stream_index": 1, "pts_time": pts, "nb_samples": 1024}
+        )
     calls: list[tuple[list[str], dict[str, Any]]] = []
     manifest_bytes = b""
     manifest_path: Path | None = None
@@ -178,11 +204,11 @@ def test_rebuild_uses_natural_order_and_publishes_verified_mp4(
     assert _option(ffmpeg_command, "-bsf:v") == (
         "setts=duration=if(eq(N\\,2)\\,3420\\,DURATION)"
     )
-    assert _option(ffmpeg_command, "-vf") == "trim=end=0.120"
+    assert _option(ffmpeg_command, "-vf") == "trim=end_frame=3"
     assert "-frames:v" not in ffmpeg_command
     assert _option(ffmpeg_command, "-c:a") == "copy"
     assert _option(ffmpeg_command, "-t") == "0.120"
-    assert _option(ffmpeg_command, "-movflags") == "+faststart"
+    assert _option(ffmpeg_command, "-movflags") == "+faststart+use_metadata_tags"
     assert "-shortest" not in ffmpeg_command
     assert all(kwargs["shell"] is False for _command, kwargs in calls)
     assert events[0]["phase"] == "probing"
@@ -225,9 +251,10 @@ def test_ffmpeg_output_limit_cannot_precede_video_timeline(
         tmp_path / "frames.ffconcat",
         tmp_path / "source.mp4",
         tmp_path / "output.mp4",
-        3,
-        video.Decimal("0.280000"),
-        video.Decimal("0.200000"),
+        video._FrameTiming(
+            normalized_pts=(video.Decimal("0"), video.Decimal("0.04"), video.Decimal("0.08")),
+            durations=(video.Decimal("0.04"), video.Decimal("0.04"), video.Decimal("0.200000")),
+        ),
         video.Decimal("0.060000"),
         None,
     )
@@ -255,7 +282,7 @@ def test_silent_rebuild_uses_container_limit_but_verifies_video_duration(
 
     command = next(item for item in commands if "-bsf:v" in item)
     assert _option(command, "-t") == "3"
-    assert _option(command, "-vf") == "trim=end=2"
+    assert _option(command, "-vf") == "trim=end_frame=1"
     assert result.audio_copied is False
     assert result.source_duration_seconds == 3
     assert result.output_duration_seconds == 2
@@ -435,19 +462,29 @@ def test_audio_selection_preserves_first_compatible_stream_or_rejects_all(
     original.write_bytes(b"source")
     payload = _probe_payload(["0.000"], duration="0.040", audio=False)
     payload["streams"].extend(
-        {"index": index, "codec_type": "audio", "codec_name": codec, "duration": "0.040"}
+        {
+            "index": index, "codec_type": "audio", "codec_name": codec,
+            "sample_rate": "16000" if codec == "alac" else "48000", "duration": "0.040",
+        }
         for index, codec in enumerate(codecs, start=1)
     )
     if len(codecs) > 1:
         payload["format"]["duration"] = "60.000000"
     output_payload = _probe_payload(["0.000"], duration="0.040", audio=bool(codecs))
     if selected_index is not None:
+        selected = payload["streams"][selected_index]
+        output_payload["streams"][1].update(
+            codec_name=selected["codec_name"], sample_rate=selected["sample_rate"],
+        )
         payload["frames"].extend(
-            {"media_type": "audio", "stream_index": index, "nb_samples": 1024 * index}
+            {"media_type": "audio", "stream_index": index, "nb_samples": 1024 * index, "pts_time": "0"}
             for index in range(1, len(codecs) + 1)
         )
         output_payload["frames"].append(
-            {"media_type": "audio", "stream_index": 1, "nb_samples": 1024 * selected_index}
+            {
+                "media_type": "audio", "stream_index": 1,
+                "nb_samples": 1024 * selected_index, "pts_time": "0",
+            }
         )
     commands: list[list[str]] = []
     temporary_paths: list[Path] = []
@@ -628,14 +665,8 @@ def test_rebuild_rejects_unverified_audio_samples_before_publication(
     (folder / "one.jpg").write_bytes(b"jpeg")
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"original")
-    source = _probe_payload(["0"], duration="0.192", audio=True)
-    output = _probe_payload(["0"], duration="0.192", audio=True)
-    for payload in (source, output):
-        payload["streams"][1]["sample_rate"] = "16000"
-        payload["frames"].extend(
-            {"media_type": "audio", "stream_index": 1, "nb_samples": 1024}
-            for _ in range(3)
-        )
+    source = _aac_with_longer_video(distorted=False)
+    output = _aac_with_longer_video(distorted=False)
     modified = source if side == "source" else output
     modified["frames"][2].pop("nb_samples")
     modified["frames"][2].update(replacement)
@@ -651,21 +682,22 @@ def test_rebuild_rejects_unverified_audio_samples_before_publication(
 
 
 def test_output_verification_rejects_lost_audio_frames() -> None:
-    audio_frame = {"nb_samples": 1024}
+    audio_stream = {"index": 1, "codec_name": "aac", "sample_rate": "16000"}
+    frames = tuple(_aac_with_longer_video(distorted=False)["frames"][1:])
     source_probe = video._MediaProbe(
         video_stream={"index": 0},
         video_frames=({},),
         audio_stream_count=1,
-        audio_stream={"index": 1},
-        audio_frames=(audio_frame, audio_frame, audio_frame),
+        audio_stream=audio_stream,
+        audio_frames=frames,
         reported_duration=video.Decimal("0.192"),
     )
     output_probe = video._MediaProbe(
         video_stream={"index": 0, "time_base": "1/90000"},
         video_frames=({},),
         audio_stream_count=1,
-        audio_stream={"index": 1},
-        audio_frames=(audio_frame, audio_frame),
+        audio_stream=audio_stream,
+        audio_frames=frames[:2],
         reported_duration=video.Decimal("0.192"),
     )
     timing = video._FrameTiming(
@@ -893,12 +925,14 @@ def test_output_verification_rejects_missing_video_time_base() -> None:
 
 
 def test_container_duration_error_contains_diagnostics() -> None:
+    audio_stream = {"index": 1, "codec_type": "audio", "codec_name": "aac", "sample_rate": "16000"}
+    audio_frames = ({"pts_time": "0", "nb_samples": 1024},)
     source_probe = video._MediaProbe(
         video_stream={"index": 0},
         video_frames=({"media_type": "video", "stream_index": 0},),
         audio_stream_count=1,
-        audio_stream={"index": 1, "codec_type": "audio"},
-        audio_frames=(),
+        audio_stream=audio_stream,
+        audio_frames=audio_frames,
         reported_duration=video.Decimal("52.416000"),
     )
     source_timing = video._FrameTiming(
@@ -913,8 +947,8 @@ def test_container_duration_error_contains_diagnostics() -> None:
         video_stream={"index": 0, "time_base": "1/90000"},
         video_frames=({"media_type": "video", "stream_index": 0},),
         audio_stream_count=1,
-        audio_stream={"index": 1, "codec_type": "audio"},
-        audio_frames=(),
+        audio_stream=audio_stream,
+        audio_frames=audio_frames,
         reported_duration=video.Decimal("53.053813"),
     )
     source_duration = video.Decimal("52.416000")
@@ -1243,6 +1277,130 @@ def _aac_with_longer_video(*, distorted: bool) -> dict[str, Any]:
     return payload
 
 
+def _copied_audio_payload(
+    start: str = "0", time_base: str = "1/16000",
+    times: tuple[str, str, str] = ("0", "0.064", "0.128"),
+) -> dict[str, Any]:
+    payload = _aac_with_longer_video(distorted=False)
+    payload["format"]["start_time"] = start
+    payload["frames"][0].update(pts_time=start, best_effort_timestamp_time=start)
+    payload["streams"][1].update(codec_name="alac", start_time=times[0], time_base=time_base)
+    for frame, pts in zip(payload["frames"][1:], times, strict=True):
+        frame["pts_time"] = pts
+    return payload
+
+
+def _assert_copied_audio_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    source: dict[str, Any], output: dict[str, Any], error: str,
+) -> None:
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    image = folder / "one.jpg"
+    image.write_bytes(b"jpeg")
+    original = tmp_path / "frames.mp4"
+    original.write_bytes(b"source")
+    unrelated = tmp_path / "other.mp4"
+    unrelated.write_bytes(b"other")
+    commands = _stub_media_tools(monkeypatch, source, output)
+
+    with pytest.raises(VideoRebuildError, match=error):
+        rebuild_video(folder)
+
+    assert all("-show_packets" not in command for command in commands)
+    assert original.read_bytes() == b"source" and image.read_bytes() == b"jpeg"
+    assert unrelated.read_bytes() == b"other"
+    assert set(tmp_path.iterdir()) == {folder, original, unrelated}
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        pytest.param("codec_name", "aac", "кодек", id="codec"),
+        pytest.param("sample_rate", "32000", "частот", id="sample-rate"),
+        pytest.param("codec_name", None, "кодек", id="missing-codec"),
+        pytest.param("sample_rate", None, "частот", id="missing-rate"),
+        pytest.param("sample_rate", 16000.5, "частот", id="fractional-rate"),
+    ],
+)
+def test_copied_audio_requires_selected_codec_and_sample_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: Any, error: str,
+) -> None:
+    source = _copied_audio_payload()
+    output = _copied_audio_payload()
+    output["streams"][1][field] = value
+    _assert_copied_audio_rejected(tmp_path, monkeypatch, source, output, error)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [("codec_name", "", "кодек"), ("sample_rate", "0", "частот")],
+)
+def test_copied_audio_rejects_matching_invalid_parameters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str, error: str,
+) -> None:
+    payload = _copied_audio_payload()
+    payload["streams"][1][field] = value
+    _assert_copied_audio_rejected(tmp_path, monkeypatch, payload, payload, error)
+
+
+def test_copied_audio_rejects_extra_track(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = _copied_audio_payload()
+    output = _copied_audio_payload()
+    output["streams"].append({**output["streams"][1], "index": 2})
+    _assert_copied_audio_rejected(tmp_path, monkeypatch, source, output, "аудиопоток")
+
+
+def test_copied_audio_requires_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = _probe_payload(["0"], duration="1", audio=True, last_duration="1")
+    _assert_copied_audio_rejected(tmp_path, monkeypatch, empty, empty, "аудиокадр")
+
+
+@pytest.mark.parametrize(
+    ("frame", "pts"),
+    [
+        pytest.param(1, "0.016", id="first"),
+        pytest.param(2, "0.080", id="middle"),
+        pytest.param(3, "0.680", id="last"),
+        pytest.param(3, "0.129001", id="over-tolerance"),
+        pytest.param(2, None, id="missing"),
+    ],
+)
+def test_copied_audio_checks_each_presentation_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frame: int, pts: str | None,
+) -> None:
+    source = _copied_audio_payload()
+    output = _copied_audio_payload()
+    output["frames"][frame]["pts_time"] = pts
+    _assert_copied_audio_rejected(tmp_path, monkeypatch, source, output, "аудиокадр")
+
+
+def test_copied_audio_preserves_initial_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _copied_audio_payload("10", "1/16000", ("10.250", "10.314", "10.378"))
+    output = _copied_audio_payload()
+    _assert_copied_audio_rejected(tmp_path, monkeypatch, source, output, "аудиокадр")
+
+
+def test_copied_audio_compares_seconds_from_container_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    (folder / "one.jpg").write_bytes(b"jpeg")
+    (tmp_path / "frames.mp4").write_bytes(b"source")
+    source = _copied_audio_payload("10", "1/16000", ("10.250", "10.314", "10.378"))
+    output = _copied_audio_payload("2", "1/32000", ("2.250", "2.315", "2.377"))
+    commands = _stub_media_tools(monkeypatch, source, output)
+
+    result = rebuild_video(folder)
+
+    assert result.audio_copied and not result.audio_timestamps_repaired
+    assert result.output_video.read_bytes() == b"rebuilt"
+    assert all("-show_packets" not in command for command in commands)
+
+
 def test_plain_aac_copy_skips_packet_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
@@ -1401,3 +1559,25 @@ def test_repaired_aac_uses_output_time_base(tmp_path: Path, monkeypatch: pytest.
 
     assert result.audio_timestamps_repaired and result.output_duration_seconds == 1
     assert result.output_video.read_bytes() == b"rebuilt"
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="FFmpeg не установлен",
+)
+def test_real_ffmpeg_rejects_matroska_named_mp4(tmp_path: Path) -> None:
+    from PIL import Image
+
+    original = tmp_path / "source.mp4"
+    output = tmp_path / "result.mp4"
+    Image.new("RGB", (96, 64)).save(tmp_path / "one.jpg")
+    _run_real([
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=96x64:r=25",
+        "-frames:v", "1", "-an", "-c:v", "libx264", "-f", "matroska", str(original),
+    ])
+
+    with pytest.raises(VideoRebuildError, match="MP4/MOV"):
+        rebuild_video(tmp_path, original, output)
+
+    assert not output.exists()
+    assert not list(tmp_path.glob("*.building.mp4"))

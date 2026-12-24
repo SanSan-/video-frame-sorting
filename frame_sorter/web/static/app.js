@@ -297,6 +297,8 @@ async function refreshWorkflow(options = {}) {
   }
   const generation = state.refreshGeneration + 1;
   state.refreshGeneration = generation;
+  const isCurrent = () => generation === state.refreshGeneration
+    && pathKey(selectedFolder) === pathKey(folderPath());
   state.refreshing = true;
   renderWorkflow();
   if (!options.silent) appendLog("Проверяю артефакты выбранного каталога.");
@@ -306,9 +308,7 @@ async function refreshWorkflow(options = {}) {
   }
   try {
     const result = await post("/api/refresh", {folder: selectedFolder});
-    if (generation !== state.refreshGeneration || pathKey(selectedFolder) !== pathKey(folderPath())) {
-      return false;
-    }
+    if (!isCurrent()) return false;
     applyWorkflowPayload(result);
     if (!options.preserveStatus) {
       setTerminalState("idle");
@@ -316,8 +316,11 @@ async function refreshWorkflow(options = {}) {
     }
     if (!options.silent) appendLog("Состояние этапов обновлено по найденным артефактам.");
     return true;
+  } catch (error) {
+    if (!isCurrent()) return false;
+    throw error;
   } finally {
-    if (generation === state.refreshGeneration) {
+    if (isCurrent()) {
       state.refreshing = false;
       renderWorkflow();
     }
@@ -411,8 +414,9 @@ async function refreshAfterTerminal(job) {
   const jobId = String(job?.job_id || "");
   if (!jobId || state.refreshedTerminalJobId === jobId) return;
   state.refreshedTerminalJobId = jobId;
-  await refreshWorkflow({silent: true, preserveStatus: true});
-  appendLog("Артефакты каталога повторно проверены после завершения задачи.");
+  if (await refreshWorkflow({silent: true, preserveStatus: true})) {
+    appendLog("Артефакты каталога повторно проверены после завершения задачи.");
+  }
 }
 
 async function finishJob(jobId) {
@@ -631,9 +635,7 @@ async function initialize() {
     folderInput.value = String(job.folder);
   }
   renderJob(job);
-  if (folderPath()) {
-    await refreshWorkflow({silent: true, preserveStatus: true});
-  }
+  if (folderPath() && !await refreshWorkflow({silent: true, preserveStatus: true})) return;
   if (!job.terminal) {
     listenJob(job.job_id, job.latest_event_id);
   } else {

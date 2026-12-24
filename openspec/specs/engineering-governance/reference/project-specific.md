@@ -44,7 +44,8 @@ $plan = Join-Path $frames "frame-sort-plan.csv"
 .\.venv\Scripts\python.exe -m frame_sorter preview --folder $frames --csv $plan
 ```
 
-Команды `python -m frame_sorter` записывают этапы и ошибки в `logs/video-frame-sorting.log` в UTF-8.
+Журнал команд `python -m frame_sorter` — `logs/video-frame-sorting.log` в UTF-8. Требования к записи этапов и ошибок
+и ограничение журнала `apply` описаны в [ENG-001](../spec.md#requirement-eng-001-среда-и-рабочие-входы).
 При успешном просмотре и восстановлении команды `preview` и `recover` записывают результат операции в этот журнал.
 Ошибки ввода и предметной области завершают команду с кодом 1 без трассировки, KeyboardInterrupt — с кодом 130.
 

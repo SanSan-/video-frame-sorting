@@ -120,6 +120,71 @@ async function reconnect() {
   assert.equal(timers.size, 0);
 }
 
+async function lateRefreshError(returnToFirst = false) {
+  await click("pick");
+  const fetch = globalThis.fetch;
+  let rejectFirst;
+  globalThis.fetch = () => new Promise((_, reject) => { rejectFirst = reject; });
+  await click("refresh");
+  globalThis.fetch = fetch;
+  const input = elements.get("folder");
+  input.value = "C:/second";
+  input.dispatchEvent(new Event("input"));
+  if (returnToFirst) {
+    input.value = folder;
+    input.dispatchEvent(new Event("input"));
+  }
+  folder = input.value;
+  input.dispatchEvent(new Event("blur"));
+  await setImmediate();
+  job = activeJob(jobId, 8);
+  await click("analyze");
+  const [stream] = streams;
+  stream.send(9, {type: "log", message: "номер 9"});
+  rejectFirst(new Error("Прежняя проверка каталога"));
+  await setImmediate();
+
+  assert.equal(input.value, folder);
+  assert.equal(stream.closed, false);
+  assert.equal(elements.get("analyze").disabled, true);
+  assert.equal(elements.get("terminalStatus").textContent, "в работе");
+  stream.send(10, {type: "log", message: "номер 10"});
+  stream.send(10, {type: "log", message: "повтор"});
+  const log = elements.get("log").textContent;
+  assert.deepEqual(log.match(/номер \d+/gu), ["номер 9", "номер 10"]);
+  assert.doesNotMatch(log, /Прежняя проверка|повтор/u);
+}
+
+async function currentRefreshError() {
+  await click("pick");
+  globalThis.fetch = async () => { throw new Error("Текущая проверка каталога"); };
+  await click("refresh");
+  assert.match(elements.get("log").textContent, /Текущая проверка каталога/u);
+  assert.equal(elements.get("terminalStatus").textContent, "ошибка");
+  assert.equal(elements.get("refresh").disabled, false);
+}
+
+async function interrupted() {
+  const [stream] = streams;
+  stream.send(9, {type: "log", message: "номер 9"});
+  stream.onerror();
+  const [retry] = timers;
+  timers.delete(retry);
+  await retry();
+  const resumed = streams[1];
+  assert.equal(resumed.path, `/api/stream/${jobId}?cursor=9`);
+  job = {...job, status: "interrupted", active: false, terminal: true,
+    latest_event_id: Number.MAX_SAFE_INTEGER, message: "Обработка прервана"};
+  resumed.send(job.latest_event_id, {type: "done", status: job.status});
+  await setImmediate();
+  assert.ok(resumed.closed);
+  assert.equal(elements.get("terminalStatus").textContent, "прервано");
+  assert.equal(elements.get("analyze").disabled, false);
+  resumed.onerror();
+  assert.equal(timers.size, 0);
+  assert.deepEqual(requests, ["/api/active-job", "/api/refresh", `/api/job/${jobId}`, "/api/refresh"]);
+}
+
 async function switchJob() {
   const [first] = streams;
   job = {...job, terminal: true, active: false, status: "completed"};
@@ -167,11 +232,15 @@ const scenarios = {
   analyzed: () => checkStage(1, "rename", "Переименовать"),
   sorted: () => checkStage(2, "rebuild", "Собрать MP4"),
   reconnect,
+  lateRefreshError,
+  returnToFirst: () => lateRefreshError(true),
+  currentRefreshError,
+  interrupted,
   switchJob,
   leavePage,
 };
 
 const scenario = process.argv[2];
-if (["reconnect", "switchJob", "leavePage"].includes(scenario)) job = activeJob(jobId, 8);
+if (["reconnect", "switchJob", "leavePage", "interrupted"].includes(scenario)) job = activeJob(jobId, 8);
 await import(new URL("app.js", staticDir));
 await scenarios[scenario]();

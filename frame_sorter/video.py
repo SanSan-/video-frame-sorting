@@ -10,22 +10,26 @@ import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import asdict, dataclass
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from dataclasses import asdict, dataclass, field as dataclass_field
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from fractions import Fraction
+from functools import cached_property
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
 from frame_sorter.exceptions import FrameSorterError, ValidationError
-from frame_sorter.io_utils import validate_frames_directory
+from frame_sorter.io_utils import output_name_occupied, resolve_output_name, validate_frames_directory
 
 FFPROBE_TIMEOUT_SECONDS = 10 * 60
 FFMPEG_TIMEOUT_SECONDS = 4 * 60 * 60
 _VIDEO_TIME_BASE = "1:90000"
 _VIDEO_TIME_BASE_DENOMINATOR = 90_000
 _MANIFEST_FRAME_RATE = "90000"
+_TIMESTAMP_TOLERANCE = Decimal("0.001")
 _STDERR_TAIL_LIMIT = 8 * 1024
+_SOURCE_ROLE = "исходного"
+_OUTPUT_ROLE = "итогового"
 ProgressCallback = Callable[[dict[str, Any]], None]
 logger = logging.getLogger(__name__)
 
@@ -82,6 +86,8 @@ class _MediaProbe:
     audio_frames: tuple[dict[str, Any], ...]
     reported_duration: Decimal | None
     start_time: Decimal = Decimal(0)
+    format_tags: dict[str, str] = dataclass_field(default_factory=dict)
+    chapters: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,11 +103,27 @@ class _FrameTiming:
     """Нормализованные метки времени и длительности кадров."""
 
     normalized_pts: tuple[Decimal, ...]
-    durations: tuple[Decimal, ...]
+    durations: tuple[Decimal | Fraction, ...]
+
+    @cached_property
+    def last_duration_ticks(self) -> int:
+        """Одно значение для кодирования и последующей проверки пакета."""
+        return _last_video_duration_ticks(self.durations[-1])
+
+    @property
+    def last_duration_seconds(self) -> Decimal:
+        duration = self.durations[-1]
+        if isinstance(duration, Fraction):
+            return Decimal(duration.numerator) / duration.denominator
+        return duration
+
+    @property
+    def encoded_last_duration(self) -> Decimal:
+        return Decimal(self.last_duration_ticks) / _VIDEO_TIME_BASE_DENOMINATOR
 
     @property
     def total_duration(self) -> Decimal:
-        return self.normalized_pts[-1] + self.durations[-1]
+        return self.normalized_pts[-1] + self.last_duration_seconds
 
 
 def rebuild_video(
@@ -186,9 +208,7 @@ def rebuild_video(
             manifest_path,
             source,
             temporary_output,
-            frame_count,
-            source_timing.total_duration,
-            source_timing.durations[-1],
+            source_timing,
             source_duration,
             audio_timestamp_repair,
             audio_stream_index,
@@ -230,6 +250,7 @@ def rebuild_video(
             source_timing=source_timing,
             source_duration=selected_duration,
             source_has_audio=source_has_audio,
+            audio_timestamps_repaired=audio_timestamp_repair is not None,
             output_probe=output_probe,
             output_timing=output_timing,
             output_duration=output_duration,
@@ -266,7 +287,7 @@ def rebuild_video(
 
 def _publish_video(temporary: Path, output: Path) -> None:
     conflict = f"Итоговый файл появился во время пересборки и не будет перезаписан: {output}"
-    if output.exists():
+    if output_name_occupied(output):
         raise VideoRebuildError(conflict)
     try:
         # В Windows rename отказывает при занятом имени. На POSIX это гарантирует link.
@@ -304,17 +325,12 @@ def _resolve_output_video(
         if value is None
         else Path(value).expanduser()
     )
-    if not candidate.is_absolute():
-        candidate = Path.cwd() / candidate
-    try:
-        output = candidate.resolve(strict=False)
-    except (OSError, RuntimeError) as exc:
-        raise ValidationError(f"Некорректный путь итогового видео: {candidate}") from exc
+    output = resolve_output_name(candidate)
     if output.suffix.casefold() != ".mp4":
         raise ValidationError("Путь итогового видео должен иметь расширение .mp4.")
     if _path_key(output) == _path_key(source):
         raise ValidationError("Итоговый файл не может совпадать с исходным видео.")
-    if output.exists():
+    if output_name_occupied(output):
         raise ValidationError(f"Итоговый файл уже существует: {output}")
     if not output.parent.is_dir():
         raise ValidationError(f"Каталог итогового видео не найден: {output.parent}")
@@ -345,6 +361,12 @@ def _probe_json(command: list[str]) -> dict[str, Any]:
     return payload
 
 
+def _check_original_format(format_data: Any) -> None:
+    name = format_data.get("format_name") if isinstance(format_data, dict) else None
+    if not isinstance(name, str) or {"mp4", "mov"}.isdisjoint(name.casefold().split(",")):
+        raise VideoRebuildError("ffprobe не подтвердил формат MP4/MOV исходного видео.")
+
+
 def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _MediaProbe:
     command = [
         ffprobe,
@@ -357,15 +379,20 @@ def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _Med
             "stream=index,codec_type,codec_name,sample_rate,nb_frames,duration,"
             "start_time,time_base,avg_frame_rate,"
             "r_frame_rate:frame=media_type,stream_index,pts_time,"
-            "best_effort_timestamp_time,pkt_duration_time,duration_time,"
-            "nb_samples:format=duration,start_time"
+            "best_effort_timestamp_time,pkt_duration_time,duration_time,duration,pkt_duration,"
+            "nb_samples:format=duration,start_time,format_name"
+            ":format_tags:stream_tags=language,handler_name"
+            ":chapter=time_base,start,end:chapter_tags=title"
         ),
         "-show_streams",
         "-show_frames",
         "-show_format",
+        "-show_chapters",
         os.fspath(path),
     ]
     payload = _probe_json(command)
+    if ffmpeg is not None:
+        _check_original_format(payload.get("format"))
     streams = payload.get("streams")
     frames = payload.get("frames")
     if not isinstance(streams, list) or not isinstance(frames, list):
@@ -415,12 +442,28 @@ def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _Med
         audio_stream=audio_stream,
         audio_frames=audio_frames,
         reported_duration=reported_duration,
+        format_tags=_media_tags(format_data, "контейнера"),
+        chapters=_probe_chapters(payload),
         start_time=(
             _finite_decimal(format_data.get("start_time")) or Decimal(0)
             if isinstance(format_data, dict)
             else Decimal(0)
         ),
     )
+
+
+def _media_tags(data: dict[str, Any] | None, label: str) -> dict[str, str]:
+    tags = data.get("tags", {}) if isinstance(data, dict) else {}
+    if not isinstance(tags, dict) or not all(isinstance(value, str) for value in tags.values()):
+        raise VideoRebuildError(f"ffprobe вернул некорректные метаданные {label}.")
+    return tags
+
+
+def _probe_chapters(payload: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+    chapters = payload.get("chapters", [])
+    if not isinstance(chapters, list) or not all(isinstance(item, dict) for item in chapters):
+        raise VideoRebuildError("ffprobe вернул некорректный список глав.")
+    return tuple(chapters)
 
 
 def _stream_frames(
@@ -608,8 +651,8 @@ def _frame_timing(
                 f"Метки времени видеокадров не возрастают на позиции {index + 1}."
             )
         durations.append(duration)
-    durations.append(_last_frame_duration(probe, normalized, durations, output=output))
-    return _FrameTiming(normalized_pts=normalized, durations=tuple(durations))
+    last = _last_frame_duration(probe, normalized, durations, output=output)
+    return _FrameTiming(normalized_pts=normalized, durations=(*durations, last))
 
 
 def _frame_timestamp(frame: dict[str, Any], position: int) -> Decimal:
@@ -622,13 +665,40 @@ def _frame_timestamp(frame: dict[str, Any], position: int) -> Decimal:
     )
 
 
+def _positive_time_base(value: Any) -> Fraction | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        time_base = Fraction(value)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return time_base if time_base > 0 else None
+
+
+def _exact_last_duration(probe: _MediaProbe, *, output: bool) -> Fraction | None:
+    """Сохраняет исходную шкалу до округления, даже если ffprobe сократил секунды до 6 знаков."""
+    time_base = _positive_time_base(probe.video_stream.get("time_base"))
+    if time_base is None:
+        return None
+    for key in ("duration", "pkt_duration"):
+        ticks = probe.video_frames[-1].get(key)
+        if isinstance(ticks, str):
+            ticks = _optional_integer(ticks)
+        if type(ticks) is int and (output or ticks > 0):
+            return ticks * time_base
+    return None
+
+
 def _last_frame_duration(
     probe: _MediaProbe,
     normalized: tuple[Decimal, ...],
     previous_durations: list[Decimal],
     *,
     output: bool,
-) -> Decimal:
+) -> Decimal | Fraction:
+    exact = _exact_last_duration(probe, output=output)
+    if exact is not None:
+        return exact
     last_frame = probe.video_frames[-1]
     for key in ("duration_time", "pkt_duration_time"):
         duration = _finite_decimal(last_frame.get(key))
@@ -652,7 +722,7 @@ def _last_frame_duration(
 def _write_concat_manifest(
     directory: Path,
     frames: tuple[Path, ...],
-    durations: tuple[Decimal, ...],
+    durations: tuple[Decimal | Fraction, ...],
 ) -> Path:
     if len(frames) != len(durations):
         raise VideoRebuildError("Число кадров и длительностей ffconcat не совпадает.")
@@ -686,7 +756,7 @@ def _concat_file_line(path: Path) -> str:
     return f"file '{escaped}'"
 
 
-def _decimal_text(value: Decimal) -> str:
+def _decimal_text(value: Decimal | Fraction) -> str:
     return format(value, "f")
 
 
@@ -705,9 +775,7 @@ def _run_ffmpeg(
     manifest: Path,
     source: Path,
     temporary_output: Path,
-    frame_count: int,
-    video_duration: Decimal,
-    last_frame_duration: Decimal,
+    timing: _FrameTiming,
     container_duration: Decimal,
     audio_timestamp_repair: _AudioTimestampRepair | None,
     audio_stream_index: int | None = None,
@@ -730,10 +798,12 @@ def _run_ffmpeg(
         "0:v:0",
         "-map_metadata",
         "1",
+        "-map_metadata:s:v:0",
+        "1:s:v:0",
         "-map_chapters",
         "1",
         "-vf",
-        f"trim=end={_decimal_text(video_duration)}",
+        f"trim=end_frame={len(timing.normalized_pts)}",
         "-c:v",
         "libx264",
         "-bf",
@@ -747,10 +817,11 @@ def _run_ffmpeg(
         "-enc_time_base:v",
         _VIDEO_TIME_BASE,
         "-bsf:v",
-        _last_video_packet_duration_filter(frame_count, last_frame_duration),
+        _last_video_packet_duration_filter(len(timing.normalized_pts), timing.last_duration_ticks),
     ]
     if audio_stream_index is not None:
         command.extend(["-map", f"1:{audio_stream_index}", "-c:a", "copy"])
+        command.extend(["-map_metadata:s:a:0", f"1:s:{audio_stream_index}"])
     if audio_timestamp_repair is not None:
         samples = audio_timestamp_repair.samples_per_packet
         sample_rate = audio_timestamp_repair.sample_rate
@@ -764,24 +835,25 @@ def _run_ffmpeg(
             ]
         )
     if audio_timestamp_repair is None:
-        # Длительность контейнера Samsung иногда заканчивается на несколько миллисекунд
-        # раньше PTS последнего видеокадра. Глобальный -t не должен отрезать этот кадр.
-        output_limit = max(container_duration, video_duration)
+        # Предел FFmpeg имеет микросекундную точность и должен включать последний пакет целиком.
+        encoded_end = timing.normalized_pts[-1] + timing.encoded_last_duration
+        output_limit = max(container_duration, timing.total_duration, encoded_end)
+        if output_limit.as_tuple().exponent < -6:
+            output_limit = output_limit.quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
         command.extend(["-t", _decimal_text(output_limit)])
     command.extend(
-        ["-movflags", "+faststart", "-y", os.fspath(temporary_output)]
+        ["-movflags", "+faststart+use_metadata_tags", "-y", os.fspath(temporary_output)]
     )
     _run_command(command, timeout=FFMPEG_TIMEOUT_SECONDS, operation="ffmpeg")
 
 
 def _last_video_packet_duration_filter(
     frame_count: int,
-    last_frame_duration: Decimal,
+    duration_ticks: int,
 ) -> str:
     """Фиксирует длительность последнего H.264-пакета в шкале 1/90000."""
     if frame_count < 1:
         raise VideoRebuildError("Некорректна длительность последнего видеокадра.")
-    duration_ticks = _last_video_duration_ticks(last_frame_duration)
     last_packet = frame_count - 1
     return (
         "setts=duration="
@@ -789,18 +861,15 @@ def _last_video_packet_duration_filter(
     )
 
 
-def _last_video_duration_ticks(last_frame_duration: Decimal) -> int:
-    """Квантует длительность последнего кадра как FFmpeg video setts."""
-    if not last_frame_duration.is_finite() or last_frame_duration <= 0:
+def _last_video_duration_ticks(last_frame_duration: Decimal | Fraction) -> int:
+    """Переводит длительность в единицы по 1/90000 с, округляя половину вверх."""
+    if (
+        isinstance(last_frame_duration, Decimal) and not last_frame_duration.is_finite()
+    ) or last_frame_duration <= 0:
         raise VideoRebuildError("Некорректна длительность последнего видеокадра.")
-    return max(
-        1,
-        int(
-            (last_frame_duration * _VIDEO_TIME_BASE_DENOMINATOR).to_integral_value(
-                rounding=ROUND_HALF_UP
-            )
-        ),
-    )
+    numerator, denominator = last_frame_duration.as_integer_ratio()
+    ticks, remainder = divmod(numerator * _VIDEO_TIME_BASE_DENOMINATOR, denominator)
+    return max(1, ticks + int(2 * remainder >= denominator))
 
 
 def _run_command(
@@ -866,8 +935,10 @@ def _verify_rebuilt_video(
     output_probe: _MediaProbe,
     output_timing: _FrameTiming,
     output_duration: Decimal,
+    audio_timestamps_repaired: bool = False,
 ) -> None:
-    _verify_audio_preserved(source_probe, source_has_audio, output_probe)
+    _verify_audio_preserved(source_probe, output_probe, audio_timestamps_repaired)
+    _verify_metadata(source_probe, output_probe)
     _verify_video_timestamps(source_timing, output_timing)
     _verify_last_frame_duration(source_timing, output_probe, output_timing)
     expected_video_duration = source_timing.total_duration
@@ -879,6 +950,47 @@ def _verify_rebuilt_video(
         expected_container_duration * Decimal("0.01"),
     )
     _verify_duration("контейнера", output_duration, expected_container_duration, container_tolerance)
+
+
+def _verify_metadata(source: _MediaProbe, output: _MediaProbe) -> None:
+    """Сравнивает пользовательские данные, не включая их значения в диагностику."""
+    technical = {"major_brand", "minor_version", "compatible_brands", "encoder"}
+    for key, value in source.format_tags.items():
+        if key not in technical and output.format_tags.get(key) != value:
+            raise VideoRebuildError(f"Не сохранено поле метаданных контейнера {key}.")
+    _verify_stream_tags(source.video_stream, output.video_stream, "видеопотока")
+    if source.audio_stream is not None:
+        _verify_stream_tags(source.audio_stream, output.audio_stream, "аудиопотока")
+
+    if len(source.chapters) != len(output.chapters):
+        raise VideoRebuildError("Изменилось число глав итогового видео.")
+    pairs = zip(source.chapters, output.chapters, strict=True)
+    for number, (before, after) in enumerate(pairs, start=1):
+        if _chapter_content(before, number) != _chapter_content(after, number):
+            raise VideoRebuildError(f"Не сохранены название, порядок или границы главы {number}.")
+
+
+def _verify_stream_tags(
+    source: dict[str, Any], output: dict[str, Any] | None, label: str
+) -> None:
+    expected = _media_tags(source, label)
+    actual = _media_tags(output, label)
+    for key in ("language", "handler_name"):
+        if key in expected and expected[key] != actual.get(key):
+            raise VideoRebuildError(f"Не сохранено поле метаданных {label} {key}.")
+
+
+def _chapter_content(
+    chapter: dict[str, Any], number: int,
+) -> tuple[str | None, Fraction, Fraction]:
+    """Сопоставляет точные границы в секундах независимо от временной базы."""
+    title = _media_tags(chapter, f"главы {number}").get("title")
+    scale = _positive_time_base(chapter.get("time_base"))
+    start = chapter.get("start")
+    end = chapter.get("end")
+    if scale is None or type(start) is not int or type(end) is not int or end < start:
+        raise VideoRebuildError(f"Некорректные границы главы {number}.")
+    return title, start * scale, end * scale
 
 
 def _verify_duration(label: str, actual: Decimal, expected: Decimal, tolerance: Decimal) -> None:
@@ -893,36 +1005,81 @@ def _verify_duration(label: str, actual: Decimal, expected: Decimal, tolerance: 
 
 
 def _verify_audio_preserved(
-    source_probe: _MediaProbe,
-    source_has_audio: bool,
-    output_probe: _MediaProbe,
+    source: _MediaProbe, output: _MediaProbe, timestamps_repaired: bool,
 ) -> None:
-    output_has_audio = output_probe.audio_stream_count > 0
-    if output_has_audio != source_has_audio:
-        expected = "присутствовать" if source_has_audio else "отсутствовать"
+    expected = 1 if source.audio_stream_count else 0
+    if output.audio_stream_count != expected:
         raise VideoRebuildError(
-            f"Проверка итогового видео не пройдена: аудиопоток должен {expected}."
+            f"Неверное число аудиопотоков в результате: {output.audio_stream_count} вместо {expected}."
         )
-    if source_has_audio:
-        source_audio_frames = len(source_probe.audio_frames)
-        output_audio_frames = len(output_probe.audio_frames)
-        if source_audio_frames != output_audio_frames:
+    if not expected:
+        return
+    source_codec, source_rate = _audio_parameters(source.audio_stream, _SOURCE_ROLE)
+    output_codec, output_rate = _audio_parameters(output.audio_stream, _OUTPUT_ROLE)
+    if source_codec != output_codec:
+        raise VideoRebuildError("В результате изменился кодек выбранного аудиопотока.")
+    if source_rate != output_rate:
+        raise VideoRebuildError(
+            "Изменилась частота дискретизации выбранного аудиопотока "
+            f"({output_rate} вместо {source_rate} Гц)."
+        )
+    _verify_audio_counts(source, output)
+    if not timestamps_repaired:
+        _verify_copied_audio_timestamps(source, output)
+
+
+def _audio_parameters(stream: dict[str, Any] | None, role: str) -> tuple[str, int]:
+    if stream is None:
+        raise VideoRebuildError(f"Не получены параметры {role} аудиопотока.")
+    codec = stream.get("codec_name")
+    if not isinstance(codec, str) or codec.strip().casefold() in ("", "unknown", "n/a"):
+        raise VideoRebuildError(f"Неизвестен кодек {role} аудиопотока.")
+    sample_rate = _positive_audio_integer(stream.get("sample_rate"))
+    if sample_rate is None:
+        raise VideoRebuildError(f"Неизвестна частота дискретизации {role} аудиопотока.")
+    return codec.casefold(), sample_rate
+
+
+def _verify_audio_counts(source: _MediaProbe, output: _MediaProbe) -> None:
+    source_count = len(source.audio_frames)
+    output_count = len(output.audio_frames)
+    if source_count != output_count:
+        raise VideoRebuildError(
+            "Проверка итогового видео не пройдена: число аудиокадров отличается "
+            f"от исходного ({output_count} вместо {source_count})."
+        )
+    if not source_count:
+        raise VideoRebuildError("Нет аудиокадров для проверки выбранной дорожки.")
+    source_samples = _audio_sample_count(source.audio_frames)
+    output_samples = _audio_sample_count(output.audio_frames)
+    if source_samples is None or output_samples is None:
+        role = _SOURCE_ROLE if source_samples is None else _OUTPUT_ROLE
+        raise VideoRebuildError(
+            f"Невозможно установить число сэмплов {role} аудиопотока: "
+            "отсутствует или некорректно значение nb_samples аудиокадра."
+        )
+    if output_samples != source_samples:
+        raise VideoRebuildError(
+            "Проверка итогового видео не пройдена: число аудиосэмплов отличается "
+            f"от исходного ({output_samples} вместо {source_samples})."
+        )
+
+
+def _verify_copied_audio_timestamps(source: _MediaProbe, output: _MediaProbe) -> None:
+    """Сравнивает метки в секундах относительно начала каждого контейнера."""
+    frames = zip(source.audio_frames, output.audio_frames, strict=True)
+    for index, (original, copied) in enumerate(frames):
+        source_pts = _finite_decimal(original.get("pts_time"))
+        output_pts = _finite_decimal(copied.get("pts_time"))
+        if source_pts is None or output_pts is None:
+            role = _SOURCE_ROLE if source_pts is None else _OUTPUT_ROLE
+            raise VideoRebuildError(f"Неизвестна метка PTS {role} аудиокадра {index}.")
+        expected = source_pts - source.start_time
+        actual = output_pts - output.start_time
+        if abs(actual - expected) > _TIMESTAMP_TOLERANCE:
             raise VideoRebuildError(
-                "Проверка итогового видео не пройдена: число аудиокадров отличается "
-                f"от исходного ({output_audio_frames} вместо {source_audio_frames})."
-            )
-        source_samples = _audio_sample_count(source_probe.audio_frames)
-        output_samples = _audio_sample_count(output_probe.audio_frames)
-        if source_samples is None or output_samples is None:
-            role = "исходного" if source_samples is None else "итогового"
-            raise VideoRebuildError(
-                f"Невозможно установить число сэмплов {role} аудиопотока: "
-                "отсутствует или некорректно значение nb_samples аудиокадра."
-            )
-        if output_samples != source_samples:
-            raise VideoRebuildError(
-                "Проверка итогового видео не пройдена: число аудиосэмплов отличается "
-                f"от исходного ({output_samples} вместо {source_samples})."
+                f"Изменилась метка PTS аудиокадра {index}: получено {_decimal_text(actual)} с, "
+                f"ожидалось {_decimal_text(expected)} с, допуск {_decimal_text(_TIMESTAMP_TOLERANCE)} с."
             )
 
 
@@ -987,7 +1144,6 @@ def _verify_video_timestamps(
     source_timing: _FrameTiming,
     output_timing: _FrameTiming,
 ) -> None:
-    timestamp_tolerance = Decimal("0.001")
     for position, (source_pts, output_pts) in enumerate(
         zip(
             source_timing.normalized_pts,
@@ -995,7 +1151,7 @@ def _verify_video_timestamps(
             strict=True,
         )
     ):
-        if abs(output_pts - source_pts) > timestamp_tolerance:
+        if abs(output_pts - source_pts) > _TIMESTAMP_TOLERANCE:
             raise VideoRebuildError(
                 "Проверка итогового видео не пройдена: метка времени кадра "
                 f"{position} отличается от исходной."
@@ -1014,20 +1170,18 @@ def _verify_last_frame_duration(
             "временную базу видеопотока."
         )
     last_frame_duration_tolerance = output_time_base / 2 + Decimal("0.000001")
-    expected_last_frame_duration = (
-        Decimal(_last_video_duration_ticks(source_timing.durations[-1]))
-        / _VIDEO_TIME_BASE_DENOMINATOR
-    )
-    actual_last_frame_duration = output_timing.durations[-1]
     _verify_duration(
-        "последнего кадра", actual_last_frame_duration,
-        expected_last_frame_duration, last_frame_duration_tolerance,
+        "последнего кадра", output_timing.last_duration_seconds,
+        source_timing.encoded_last_duration, last_frame_duration_tolerance,
     )
 
 
 def _audio_frame_samples(frame: dict[str, Any]) -> int | None:
-    """Принимает только положительное целое число сэмплов без округления."""
-    value = frame.get("nb_samples")
+    return _positive_audio_integer(frame.get("nb_samples"))
+
+
+def _positive_audio_integer(value: Any) -> int | None:
+    """Проверяет частоту или число сэмплов без округления."""
     if isinstance(value, str) and value.isascii() and value.isdecimal():
         value = _optional_integer(value)
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:

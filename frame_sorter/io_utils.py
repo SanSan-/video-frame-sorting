@@ -77,12 +77,31 @@ def _resolve_frames_root(folder: str | Path) -> Path:
     return root
 
 
+def resolve_output_name(candidate: Path) -> Path:
+    """Разрешает родительский каталог, оставляя конечную запись без перехода по ссылке."""
+    try:
+        return candidate.parent.resolve(strict=False) / candidate.name
+    except (OSError, RuntimeError) as exc:
+        raise ValidationError(f"Некорректный путь итогового видео: {candidate}") from exc
+
+
+def output_name_occupied(path: Path) -> bool:
+    """Даже ссылка на отсутствующий файл занимает имя результата."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ValidationError(f"Не удалось проверить имя итогового файла: {path}") from exc
+    return True
+
+
 def _collect_frame_paths(root: Path) -> list[Path]:
     """Собирает проверенные JPEG без рекурсивного обхода."""
     paths: list[Path] = []
     try:
         with os.scandir(root) as scanner:
-            entries = sorted(scanner, key=lambda item: item.name.casefold())
+            entries = list(scanner)
     except OSError as exc:
         raise ValidationError(f"Не удалось прочитать каталог {root}: {exc}") from exc
     for entry in entries:
@@ -126,8 +145,8 @@ def _build_frame_entries(paths: list[Path]) -> tuple[FrameEntry, ...]:
     return tuple(frames)
 
 
-def natural_name_key(name: str) -> tuple[tuple[int, object, int], ...]:
-    """Сортирует произвольные имена естественно: `frame2` раньше `frame10`."""
+def natural_name_key(name: str) -> tuple[tuple[tuple[int, object, int], ...], str]:
+    """Упорядочивает по числам, затем по написанию равных чисел в имени."""
     parts: list[tuple[int, object, int]] = []
     for part in _NATURAL_PART_RE.split(name):
         if not part:
@@ -136,7 +155,7 @@ def natural_name_key(name: str) -> tuple[tuple[int, object, int], ...]:
             parts.append((1, int(part), len(part)))
         else:
             parts.append((0, part.casefold(), len(part)))
-    return tuple(parts)
+    return tuple(parts), name.casefold()
 
 
 def _build_target_names(paths: list[Path]) -> tuple[tuple[str, ...], str]:
@@ -263,68 +282,6 @@ def completed_transactions(folder: Path) -> Iterator[tuple[TransactionRevision, 
         yield _transaction_revision(journal, data), data
 
 
-def transaction_kind(folder: Path, data: dict[str, Any]) -> str:
-    """Для прежнего журнала ищет входной план только среди местных артефактов."""
-    if "kind" in data:
-        return data["kind"]
-    source = data.get("csv_path")
-    if not isinstance(source, str) or not Path(source).is_absolute():
-        raise TransactionError("Журнал не содержит путь применённого плана.")
-    path = Path(source)
-    plan_id = data.get("plan_id")
-    if "plan_id" not in data and path.parent == folder and path.name.startswith("frame-sort-undo-"):
-        return "undo"
-    if "plan_id" not in data and path == folder / "frame-sort-plan.csv":
-        return _kind_from_history(folder, data["transaction_id"], None)
-    if not isinstance(plan_id, str) or not plan_id:
-        raise TransactionError("Не удалось установить вид операции по прежнему журналу.")
-    kind = _kind_from_local_plan(path, plan_id) if path.parent == folder else None
-    return kind or _kind_from_history(folder, data["transaction_id"], plan_id)
-
-
-def _kind_from_local_plan(path: Path, plan_id: str) -> str | None:
-    metadata = _local_plan_metadata(path)
-    if metadata.get("plan_id") != plan_id:
-        return None
-    if metadata.get("algorithm_version") == "undo-v1":
-        return "undo"
-    if metadata.get("naming_mode") in ("generated-frame-pattern", "preserved-numeric-pattern"):
-        return "sort"
-    return None
-
-
-def _kind_from_history(folder: Path, transaction_id: str, plan_id: str | None) -> str:
-    """Сопоставляет удалённый или внешний входной план с прежними обратными парами."""
-    complete = True
-    for revision, previous in completed_transactions(folder):
-        if revision.transaction_id == transaction_id:
-            continue
-        if plan_id is None:
-            raise TransactionError("Для сопоставления с прежними операциями нужен идентификатор плана.")
-        undo_id = previous.get("undo_plan_id")
-        if undo_id is None:
-            pair = folder / f"frame-sort-undo-{revision.transaction_id}.csv"
-            undo_id = _local_plan_metadata(pair).get("plan_id")
-        if undo_id == plan_id:
-            return "undo"
-        if not isinstance(undo_id, str) or not undo_id:
-            complete = False
-    if not complete:
-        raise TransactionError("Не удалось установить вид операции по неполной истории.")
-    return "sort"
-
-
-def _local_plan_metadata(path: Path) -> dict[str, Any]:
-    metadata = metadata_path_for(path)
-    if not metadata.is_file() or metadata.is_symlink():
-        return {}
-    try:
-        value = json.loads(metadata.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
 def _transaction_revision(journal: Path, data: dict[str, Any]) -> TransactionRevision:
     transaction_id = data.get("transaction_id")
     if (
@@ -358,7 +315,8 @@ __all__ = [
     "frame_snapshot",
     "metadata_path_for",
     "natural_name_key",
+    "output_name_occupied",
+    "resolve_output_name",
     "snapshot_digest",
-    "transaction_kind",
     "validate_frames_directory",
 ]

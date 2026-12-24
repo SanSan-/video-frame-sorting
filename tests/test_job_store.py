@@ -72,6 +72,45 @@ def test_recovery_terminalizes_active_job_once(tmp_path: Path) -> None:
     store.close()
 
 
+def test_recovery_reserves_last_safe_event_id(tmp_path: Path) -> None:
+    database = tmp_path / "jobs.sqlite3"
+    job_id = "e" * 32
+    snapshot = _snapshot(job_id, active=True, terminal=False, updated=20.0)
+    events = [(i, {"type": "log", "message": str(i)}) for i in range(1, 9)]
+    with closing(SQLiteJobStore(database)) as store:
+        store.save(snapshot, events)
+
+    with closing(SQLiteJobStore(database)) as store:
+        assert store.recover_interrupted() == [job_id]
+        recovered = store.load(job_id)
+        assert recovered is not None
+        assert recovered["latest_event_id"] == 2**53 - 1
+        assert [entry["id"] for entry in recovered["events"]] == [*range(1, 9), 2**53 - 1]
+        assert recovered["events"][-1]["event"] == recovered["terminal_event"]
+        assert recovered["terminal_event"]["status"] == "interrupted"
+
+    with closing(SQLiteJobStore(database)) as store:
+        assert store.recover_interrupted() == []
+        assert store.load(job_id) == recovered
+
+
+def test_live_events_cannot_take_recovery_id(log_store: SQLiteJobStore, tmp_path: Path) -> None:
+    job_id = _start_with_logs(tmp_path, [])
+    task = web_app._jobs[job_id]
+    task["latest_event_id"] = 2**53 - 3
+    web_app._append_log(job_id, "Последнее доступное событие")
+    assert task["latest_event_id"] == 2**53 - 2
+    before = log_store.load(job_id)
+    with pytest.raises(OverflowError):
+        web_app._append_log(job_id, "Недоступное событие")
+    assert task["latest_event_id"] == 2**53 - 2
+    assert log_store.load(job_id) == before
+    snapshot = web_app.job(job_id)
+    with pytest.raises(ValueError, match="event_id"):
+        log_store.save(snapshot, [(2**53 - 1, {"type": "log"})])
+    assert log_store.load(job_id) == before
+
+
 def test_close_is_idempotent(tmp_path: Path) -> None:
     store = SQLiteJobStore(tmp_path / "jobs.sqlite3")
     store.close()

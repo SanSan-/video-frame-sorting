@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 from pathlib import Path
 from shutil import copyfile
@@ -158,27 +159,34 @@ def test_only_one_background_job_is_active(tmp_path: Path, monkeypatch) -> None:
     assert _wait(client, first.json()["job_id"])["status"] == "completed"
 
 
-@pytest.mark.parametrize("previous", [False, True])
-@pytest.mark.parametrize("failure", ["save", "start"])
-def test_start_failure_preserves_last_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous: bool, failure: str,
-) -> None:
+def _enable_test_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(web_app, "service_api", FakeService())
     monkeypatch.setenv(web_app.WEB_RUNTIME_LOGGING_ENV, "1")
     monkeypatch.setenv("WEB_JOB_DB", str(tmp_path / "jobs.sqlite3"))
     monkeypatch.setattr(web_app, "setup_web_logging", lambda: None)
 
+
+def _run_test_analysis(client: TestClient, folder: Path) -> str:
+    response = client.post("/api/analyze", headers=ORIGIN, json={"folder": str(folder)})
+    assert response.status_code == 202
+    job_id = response.json()["job_id"]
+    assert _wait(client, job_id)["status"] == "completed"
+    return job_id
+
+
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("failure", ["save", "start"])
+def test_start_failure_preserves_last_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous: bool, failure: str,
+) -> None:
+    _enable_test_history(tmp_path, monkeypatch)
+
     def refuse(*args, **kwargs):
         raise RuntimeError("отказ запуска")
 
-    def run_analysis(client: TestClient) -> None:
-        response = client.post("/api/analyze", headers=ORIGIN, json={"folder": str(tmp_path)})
-        assert response.status_code == 202
-        assert _wait(client, response.json()["job_id"])["status"] == "completed"
-
     with TestClient(web_app.app) as client:
         if previous:
-            run_analysis(client)
+            _run_test_analysis(client, tmp_path)
         store = web_app._job_store
         assert store is not None
         saved = store.list()
@@ -197,7 +205,93 @@ def test_start_failure_preserves_last_job(
         assert all(not job["active"] for job in client.get("/api/jobs").json()["jobs"])
         assert set(web_app._job_conditions) == set(web_app._jobs) == {job["job_id"] for job in saved}
         assert not web_app._workers
-        run_analysis(client)
+        _run_test_analysis(client, tmp_path)
+
+
+def _history(client: TestClient) -> dict[str, dict]:
+    jobs = client.get("/api/jobs").json()["jobs"]
+    return {row["job_id"]: client.get(f"/api/jobs/{row['job_id']}").json() for row in jobs}
+
+
+def _deny_commit(action: int, operation: str | None, *_args) -> int:
+    if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT":
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+def _refuse_start(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, store: SQLiteJobStore, failure: str,
+) -> None:
+    workers: list[threading.Thread] = []
+    service_calls: list[Path] = []
+    start = threading.Thread.start
+
+    def track_start(worker: threading.Thread) -> None:
+        if failure == "start":
+            raise RuntimeError("отказ запуска")
+        start(worker)
+        workers.append(worker)
+
+    def unexpected_analysis(folder, *_args, **_kwargs):
+        service_calls.append(folder)
+        return {}
+
+    with monkeypatch.context() as fault:
+        fault.setattr(threading.Thread, "start", track_start)
+        fault.setattr(web_app.service_api, "analyze_folder", unexpected_analysis)
+        if failure == "commit":
+            store._connection.set_authorizer(_deny_commit)
+        try:
+            expected = RuntimeError if failure == "start" else sqlite3.DatabaseError
+            with pytest.raises(expected):
+                web_app._start_job("analysis", folder, web_app._run_analysis, None)
+        finally:
+            store._connection.set_authorizer(None)
+        for worker in workers:
+            worker.join(timeout=3)
+            assert not worker.is_alive()
+    assert len(workers) == int(failure == "commit")
+    assert not service_calls
+    assert not store._connection.in_transaction
+    assert not web_app._workers
+
+
+@pytest.mark.parametrize("failure", ["start", "commit"])
+def test_start_failure_preserves_full_history_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    _enable_test_history(tmp_path, monkeypatch)
+    with TestClient(web_app.app) as client:
+        for _ in range(16):
+            _run_test_analysis(client, tmp_path)
+        store = web_app._job_store
+        assert store is not None
+        saved = store.list()
+        history = _history(client)
+        assert len(history) == len(saved) == 16
+        assert all(job["events"][-1]["event"]["type"] == "done" for job in history.values())
+        previous = client.get("/api/active-job").json()
+
+        _refuse_start(tmp_path, monkeypatch, store, failure)
+
+        assert _history(client) == history
+        assert store.list() == saved
+        for route in ("/api/active", "/api/active-job"):
+            assert client.get(route).json() == previous
+
+    with TestClient(web_app.app) as client:
+        assert _history(client) == history
+        store = web_app._job_store
+        assert store is not None and store.list() == saved
+        new_id = _run_test_analysis(client, tmp_path)
+        remaining = _history(client)
+        assert len(remaining) == 16
+        assert remaining.pop(new_id)["status"] == "completed"
+        oldest = saved[-1]["job_id"]
+        del history[oldest]
+        assert remaining == history
+        assert store.list()[1:] == saved[:-1]
+        assert client.get(f"/api/jobs/{oldest}").status_code == 404
 
 
 @pytest.mark.parametrize("version", ["local-return-v1", "local-return-v2"])
@@ -232,10 +326,10 @@ def test_direct_rename_rejects_stale_algorithm_without_changing_frames(
     assert not list(frame_directory.glob("frame-sort-undo-*.csv"))
 
 
-@pytest.mark.parametrize("version_override", [None, "undo-v1"])
+@pytest.mark.parametrize("override", [None, "undo-v1", "base_transaction_id"])
 def test_direct_rename_rejects_restored_plan_after_undo(
     frame_directory: Path,
-    version_override: str | None,
+    override: str | None,
 ) -> None:
     from frame_sorter.io_utils import atomic_write_json
     from frame_sorter.service import analyze_folder, apply_rename
@@ -249,9 +343,12 @@ def test_direct_rename_rejects_restored_plan_after_undo(
     analyze_folder(frame_directory)
     newer = restored.journal_path.stat().st_mtime_ns + 10_000_000_000
     for path, data in previous_pair.items():
-        if path == plan.metadata_path and version_override is not None:
+        if path == plan.metadata_path and override is not None:
             metadata = json.loads(data.decode("utf-8"))
-            metadata["algorithm_version"] = version_override
+            if override == "base_transaction_id":
+                metadata[override] = restored.transaction_id
+            else:
+                metadata["algorithm_version"] = override
             atomic_write_json(path, metadata)
         else:
             path.write_bytes(data)
@@ -718,6 +815,68 @@ def test_sse_replays_events_and_honors_cursor(tmp_path: Path, monkeypatch) -> No
     assert exhausted.text == ""
 
 
+@pytest.mark.parametrize("cursor", [9, 14])
+def test_sse_recovers_after_unsaved_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cursor: int,
+) -> None:
+    _enable_test_history(tmp_path, monkeypatch)
+    ready = threading.Event()
+    release = threading.Event()
+
+    def analyze(_folder, _output_csv, *, emit_event):
+        emit_event({"progress": 20})
+        emit_event({"progress": 40})
+        ready.set()
+        assert release.wait(5)
+        return {}
+
+    monkeypatch.setattr(web_app.service_api, "analyze_folder", analyze)
+    with TestClient(web_app.app) as client:
+        store = web_app._job_store
+        assert store is not None
+        try:
+            started = client.post("/api/analyze", headers=ORIGIN, json={"folder": str(tmp_path)})
+            job_id = started.json()["job_id"]
+            assert ready.wait(5)
+            snapshot = store.load(job_id)
+            assert snapshot is not None
+            assert [entry["id"] for entry in snapshot["events"]] == list(range(1, 9))
+
+            def refuse(*_args, **_kwargs):
+                raise sqlite3.OperationalError("отказ записи")
+
+            monkeypatch.setattr(store, "save", refuse)
+            for number in range(9, cursor + 1):
+                web_app._append_log(job_id, f"Сообщение {number}")
+            stream = web_app._iter_sse(job_id, 8)
+            for number in range(9, cursor + 1):
+                assert next(stream).startswith(f"id: {number}\n")
+            stream.close()
+        finally:
+            release.set()
+        assert _wait(client, job_id)["persistence_error"] == "отказ записи"
+        assert store.load(job_id) == snapshot
+
+    with TestClient(web_app.app) as client:
+        path = f"/api/stream/{job_id}"
+        resumed = client.get(path, params={"cursor": cursor})
+        assert resumed.status_code == 200
+        lines = resumed.text.splitlines()
+        assert len(lines) == 3
+        event_id = int(lines[0].removeprefix("id: "))
+        assert cursor < event_id <= 2**53 - 1
+        terminal = json.loads(lines[1].removeprefix("data: "))
+        assert terminal["type"] == "done" and terminal["status"] == "interrupted"
+        recovered = client.get(f"/api/jobs/{job_id}").json()
+        assert recovered["latest_event_id"] == event_id
+        assert recovered["events"][-1] == {"id": event_id, "event": terminal}
+        assert client.get(path, params={"cursor": event_id}).text == ""
+
+    with TestClient(web_app.app) as client:
+        assert client.get(f"/api/jobs/{job_id}").json() == recovered
+        assert client.get(path, headers={"Last-Event-ID": str(event_id)}).text == ""
+
+
 def test_sse_sends_keep_alive_while_waiting(monkeypatch) -> None:
     job_id = "sse-keep-alive"
     task = {
@@ -819,3 +978,64 @@ def test_sqlite_is_enabled_only_for_explicit_web_runtime(tmp_path: Path, monkeyp
         assert recovered["terminal"] is True
         assert web_app._job_store is not None
     assert web_app._job_store is None
+
+
+@pytest.mark.parametrize("action", ["undo", "rebuild"])
+def test_web_rejects_foreign_metadata_in_legacy_undo_history(
+    frame_directory: Path, action: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from frame_sorter.io_utils import atomic_write_json, metadata_path_for
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    renamed = apply_rename(folder, analyze_folder(folder).csv_path)
+    restored = apply_rename(folder, renamed.undo_csv_path)
+    for journal in (renamed.journal_path, restored.journal_path):
+        record = json.loads(journal.read_text(encoding="utf-8"))
+        del record["kind"], record["undo_plan_id"]
+        atomic_write_json(journal, record)
+    renamed.undo_csv_path.unlink()
+    copyfile(metadata_path_for(restored.undo_csv_path), metadata_path_for(renamed.undo_csv_path))
+
+    service = FakeService()
+    monkeypatch.setattr(web_app.service_api, "rebuild_video", service.rebuild_video)
+    before = _transaction_files(folder)
+    result = _web_action(folder, action)
+    assert _transaction_files(folder) == before
+    assert not service.rebuild_calls
+    assert result == "rejected"
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_rebuild_rejects_dangling_output_link(
+    tmp_path: Path, monkeypatch, dangling_output, late: bool
+) -> None:
+    _write_sort_journal(tmp_path, tmp_path / "frame-sort-undo-test.csv", "test")
+    service = FakeService()
+    monkeypatch.setattr(web_app, "service_api", service)
+    output = tmp_path / "requested.mp4"
+    start = web_app._start_job
+    if late:
+        def occupy_then_start(*args):
+            dangling_output(output)
+            return start(*args)
+
+        monkeypatch.setattr(web_app, "_start_job", occupy_then_start)
+    else:
+        dangling_output(output)
+        monkeypatch.setattr(web_app, "_start_job", lambda *_: pytest.fail("Создана задача"))
+    client = TestClient(web_app.app)
+    response = client.post(
+        "/api/rebuild",
+        headers=ORIGIN,
+        json={"folder": str(tmp_path), "confirm": True, "output_video": str(output)},
+    )
+
+    if late:
+        assert response.status_code == 202
+        job = _wait(client, response.json()["job_id"])
+        assert job["status"] == "failed" and "уже существует" in job["error"]
+    else:
+        assert response.status_code == 409
+    assert output.is_symlink() and not output.readlink().exists()
+    assert not service.rebuild_calls

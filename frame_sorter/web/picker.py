@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
+from frame_sorter.io_utils import output_name_occupied, resolve_output_name
+
 
 class PickerError(RuntimeError):
     """Ошибка системного диалога выбора пути."""
@@ -99,7 +101,8 @@ def _validate_video_path(
     selected: str,
     kind: Literal["source", "output"],
 ) -> Path:
-    path = Path(selected).expanduser().resolve(strict=kind == "source")
+    candidate = Path(selected).expanduser()
+    path = candidate.resolve(strict=True) if kind == "source" else resolve_output_name(candidate)
     if path.suffix.casefold() != ".mp4":
         raise PickerError("Необходимо выбрать путь с расширением .mp4.")
     if kind == "source" and not path.is_file():
@@ -107,6 +110,6 @@ def _validate_video_path(
     if kind == "output":
         if not path.parent.is_dir():
             raise PickerError(f"Каталог выходного файла не найден: {path.parent}")
-        if path.exists():
+        if output_name_occupied(path):
             raise PickerError(f"Выходной файл уже существует: {path}")
     return path
