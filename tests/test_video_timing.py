@@ -13,6 +13,7 @@ import pytest
 from PIL import Image
 
 from frame_sorter import video
+from tests.test_video import _probe_payload, _stub_media_tools
 
 
 def _probe(time_base: str, **duration: object) -> video._MediaProbe:
@@ -169,3 +170,51 @@ def test_aac_interval_at_exact_tolerance(last: int) -> None:
         reported_duration=None,
     )
     assert (video._audio_timestamp_repair(probe) is not None) == (last > 4448)
+
+
+@pytest.mark.parametrize("output_ticks", [3002, 3003])
+def test_single_frame_period_rounds_half_up_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output_ticks: int,
+) -> None:
+    Image.new("RGB", (96, 64)).save(tmp_path / "frame.jpg")
+    original = tmp_path / "original.mp4"
+    original.write_bytes(b"original")
+    output = tmp_path / "rebuilt.mp4"
+    source = _probe_payload(["0"], duration="0.033367", audio=False)
+    del source["frames"][0]["duration_time"], source["streams"][0]["duration"]
+    source["streams"][0]["avg_frame_rate"] = "36000/1201"
+    result = _probe_payload(["0"], duration="0.033367", audio=False)
+    result["frames"][0]["duration"] = output_ticks
+    commands = _stub_media_tools(monkeypatch, source, result)
+
+    if output_ticks == 3003:
+        assert video.rebuild_video(tmp_path, original, output).output_video == output
+    else:
+        with pytest.raises(video.VideoRebuildError, match="длительность последнего кадра"):
+            video.rebuild_video(tmp_path, original, output)
+        assert not output.exists()
+    encoder = next(cmd for cmd in commands if "-bsf:v" in cmd)
+    assert encoder[encoder.index("-bsf:v") + 1].endswith(r"\,3003\,DURATION)")
+    assert original.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize(
+    ("ticks", "seconds", "accepted"),
+    [
+        (3604, "0.040050", True), (3604, "0.040051", True), (3604, "0.040052", False),
+        (3605, "0.040050", True), (3605, "0.040049", True), (3605, "0.040048", False),
+    ],
+)
+def test_last_frame_tolerance_includes_both_exact_endpoints(
+    ticks: int, seconds: str, accepted: bool,
+) -> None:
+    source = _probe("1/90000", duration=ticks)
+    output = _probe("1/90000", duration_time=seconds)
+    original = video._frame_timing(source, expected_count=2, output=False)
+    actual = video._frame_timing(output, expected_count=2, output=True)
+
+    if accepted:
+        video._verify_last_frame_duration(original, output, actual)
+    else:
+        with pytest.raises(video.VideoRebuildError, match="длительность последнего кадра"):
+            video._verify_last_frame_duration(original, output, actual)

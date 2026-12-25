@@ -80,10 +80,13 @@ $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Sil
 if ($listener) {
     try {
         $response = Invoke-WebRequest -UseBasicParsing -Uri "$serviceUrl/api/health" -TimeoutSec 2
-        $health = $response.Content | ConvertFrom-Json
+        $health = ConvertFrom-Json -InputObject $response.Content
         if ($response.StatusCode -eq 200 -and
-            $health.service -eq "ocr-video-frame-sorting" -and
-            $health.status -eq "ok") {
+            $health.GetType() -eq [System.Management.Automation.PSCustomObject] -and
+            $health.PSObject.Properties["service"].Name.Equals("service") -and
+            $health.PSObject.Properties["status"].Name.Equals("status") -and
+            $health.service -is [string] -and $health.service.Equals("ocr-video-frame-sorting") -and
+            $health.status -is [string] -and $health.status.Equals("ok")) {
             Write-Host "Video Frame Sorter web already running: $serviceUrl"
             exit 0
         }

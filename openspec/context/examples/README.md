@@ -113,3 +113,59 @@
     `test_duration_errors_include_actual_expected_delta_and_tolerance` проверяет сообщения о сокращённом
     последнем кадре и увеличенной длительности видеоряда: фактическое и ожидаемое значения, абсолютную разницу
     и допуск в секундах. Контракт: [VID-008](../../specs/video-rebuild/spec.md).
+
+11. **Два имени одного CSV в Windows.**
+    В [test_analysis.py](../../../tests/test_analysis.py) тест `test_short_name_cannot_overwrite_undo`
+    получает короткое имя 8.3 у существующего файла и проверяет сохранность обратного CSV и его метаданных.
+    В `test_short_name_becomes_reserved_during_analysis` защищённый файл появляется после выбора пути.
+    В `test_short_name_of_regular_plan_is_writable` такое же обращение к обычному плану допустимо.
+    Контракт задаёт [ANA-005](../../specs/frame-analysis/spec.md).
+
+12. **Сверка истории перед действием.**
+    В [test_history_integrity.py](../../../tests/test_history_integrity.py) тест
+    `test_legacy_entry_must_match_snapshot` изменяет прежний журнал после успешного просмотра.
+    Повторный просмотр и применение запрещены как для местного, так и для перенесённого плана.
+    В `test_new_sort_after_moved_legacy_undo` после переноса пары и возврата имён новая сортировка
+    подтверждается по её собственному плану и предыдущему поколению.
+    В [test_web_app.py](../../../tests/test_web_app.py) тест `test_web_rechecks_all_journals_after_lock`
+    меняет путь в более раннем журнале уже под блокировкой. Переименование и отмена отклоняются.
+    Условия задают [REN-002 и REN-005](../../specs/rename-transactions/spec.md) и
+    [WEB-003](../../specs/local-web-workflow/spec.md).
+
+13. **Прерывание до регистрации обратной пары.**
+    В [test_transaction_cleanup.py](../../../tests/test_transaction_cleanup.py) тест
+    `test_process_exits_before_file_registration` завершает дочерний процесс сразу после создания
+    временного CSV или файла метаданных. Имя известно, принадлежность не подтверждена.
+    При обоих способах выбора журнала файл сохраняется. После его переноса повторное восстановление
+    завершается откатом по [REN-004](../../specs/rename-transactions/spec.md).
+
+14. **Формат кадра и точное время звука.**
+    В [test_video_validation.py](../../../tests/test_video_validation.py) тест
+    `test_rebuild_rejects_embedded_jpeg_before_encoding` исключает PNG и TIFF с вложенным JPEG.
+    В `test_aac_repair_uses_exact_longest_stream_when_durations_missing` при 24 000 Гц конец
+    последнего кадра на отметке 4448 + 1024 = 5472 отстоит от 3072 на 2400 единиц, то есть ровно
+    на 0,100 с. Коррекция не нужна. Сдвиг на одну единицу до 5473 превышает допуск и требует коррекции.
+    Условия задают [VID-001 и VID-006](../../specs/video-rebuild/spec.md).
+
+15. **Порядок кадров при параллельной отмене.**
+    В [test_web_app.py](../../../tests/test_web_app.py) тест
+    `test_web_rebuild_keeps_confirmed_order_after_cli_undo` восстанавливает имена после строгого просмотра.
+    Положение движущегося прямоугольника на каждом кадре готового MP4 подтверждает порядок сортировки.
+    Повторная сборка отклоняется по [WEB-002](../../specs/local-web-workflow/spec.md).
+    Копия требует свободного места в системном временном каталоге по суммарному размеру JPEG.
+
+16. **Защита входов от замены.**
+    В [test_analysis.py](../../../tests/test_analysis.py) тест
+    `test_analysis_preserves_previous_plan_on_changed_input` проверяет сохранность прежней пары
+    и повторный просмотр нового плана по [ANA-001 и ANA-005](../../specs/frame-analysis/spec.md).
+    В [test_video_publication.py](../../../tests/test_video_publication.py) тест
+    `test_video_input_protection_through_encoding` проверяет изменение списка на месте
+    и попытку записи в JPEG до кодирования и во время него по [VID-001 и VID-002](../../specs/video-rebuild/spec.md).
+
+17. **Каталоги K и K в Windows.**
+    Отличие символа K (U+004B) от знака Кельвина (U+212A) существенно для путей.
+    В [test_web_history_paths.py](../../../tests/test_web_history_paths.py)
+    `test_web_plan_must_be_local_even_for_similar_paths` исключает применение внешней пары через веб-сервис.
+    В [test_renamer.py](../../../tests/test_renamer.py) тест
+    `test_recovery_rejects_journal_in_similar_directory` проверяет отказ при явном выборе внешнего журнала.
+    Условия задают [WEB-003](../../specs/local-web-workflow/spec.md) и [REN-004](../../specs/rename-transactions/spec.md).

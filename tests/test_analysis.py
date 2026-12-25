@@ -393,3 +393,119 @@ def test_expanded_index_respects_windows_name_limit(tmp_path: Path, extra: int) 
         assert json.loads(plan.metadata_path.read_text(encoding="utf-8"))["target_names"][-1] == (
             f"{prefix}_10.jpg"
         )
+
+
+def _short_name(path: Path) -> Path:
+    import ctypes
+
+    if not hasattr(ctypes, "windll"):
+        pytest.skip("Для проверки имён 8.3 нужна Windows.")
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+    assert 0 < size < len(buffer)
+    alias = path.with_name(Path(buffer.value).name)
+    if alias == path:
+        pytest.skip("Файловая система не создала короткое имя.")
+    assert alias.samefile(path)
+    return alias
+
+
+@pytest.mark.parametrize("variant", ["reserved", "moved", "without_metadata"])
+def test_short_name_cannot_overwrite_undo(frame_directory: Path, variant: str) -> None:
+    plan = analyze_folder(frame_directory)
+    undo = apply_rename(frame_directory, plan.csv_path).undo_csv_path
+    meta = undo.with_suffix(".meta.json")
+    if variant == "moved":
+        undo = undo.rename(undo.with_name("restore-long-name.csv"))
+        meta = meta.rename(undo.with_suffix(".meta.json"))
+    if variant == "without_metadata":
+        meta.unlink()
+    alias = _short_name(undo)
+    before = {p.name: p.read_bytes() for p in frame_directory.iterdir() if p.is_file()}
+    with pytest.raises(ValidationError, match="обратн"):
+        analyze_folder(frame_directory, alias)
+    assert {p.name: p.read_bytes() for p in frame_directory.iterdir() if p.is_file()} == before
+    assert not alias.with_suffix(".meta.json").exists()
+    if meta.exists():
+        preview_rename(frame_directory, undo)
+
+
+def test_short_name_of_regular_plan_is_writable(frame_directory: Path) -> None:
+    path = frame_directory / "frame-sort-undo-regular.csv"
+    path.write_text("старый план", encoding="utf-8")
+    plan = analyze_folder(frame_directory, _short_name(path))
+    assert plan.csv_path == path
+    preview_rename(frame_directory, path)
+
+
+def test_short_name_becomes_reserved_during_analysis(frame_directory: Path) -> None:
+    target = frame_directory / ("frame-sort-undo-" + "1" * 32 + ".csv")
+    target.write_bytes(b"reserved")
+    alias = _short_name(target)
+    target.unlink()
+
+    def occupy_alias(event):
+        if not target.exists():
+            target.write_bytes(b"reserved")
+            assert alias.samefile(target)
+
+    with pytest.raises(ValidationError, match="обратн"):
+        analyze_folder(frame_directory, alias, emit_event=occupy_alias)
+    assert target.read_bytes() == b"reserved"
+    assert not alias.with_suffix(".meta.json").exists()
+
+
+@pytest.mark.parametrize("change", ["link", "replacement", "rewrite", "addition", "transaction"])
+def test_analysis_preserves_previous_plan_on_changed_input(
+    frame_directory: Path, tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from frame_sorter.exceptions import TransactionError
+
+    original = analyze_folder(frame_directory)
+    previous = {p: p.read_bytes() for p in (original.csv_path, original.metadata_path)}
+    frame = min(frame_directory.glob("*.jpg"))
+    external = tmp_path / "external.jpg"
+    external.write_bytes(frame.read_bytes())
+    old_bytes = external.read_bytes()
+    saved = tmp_path / "saved.jpg"
+    extra = frame_directory / "extra.jpg"
+    journal = frame_directory / ".frame-sort-state" / "transaction-new.json"
+
+    def watch_reads(path: Path) -> bytes:
+        assert not path.is_symlink(), "Анализ обратился к цели ссылки"
+        return read_bytes(path)
+
+    def change_input(event: dict) -> None:
+        if event["phase"] != "loading":
+            return
+        if event["processed"]:
+            if change == "addition":
+                extra.write_bytes(old_bytes)
+            if change == "transaction":
+                journal.parent.mkdir()
+                journal.write_text('{"status":"prepared"}', encoding="utf-8")
+        elif change == "rewrite":
+            frame.write_bytes(old_bytes + b"changed")
+        elif change in {"link", "replacement"}:
+            frame.rename(saved)
+            if change == "link":
+                frame.symlink_to(external)
+            else:
+                from shutil import copy2
+
+                copy2(saved, frame)
+                assert frame.stat().st_mtime_ns == saved.stat().st_mtime_ns
+
+    read_bytes = Path.read_bytes
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", watch_reads)
+        with pytest.raises(TransactionError if change == "transaction" else ValidationError):
+            analyze_folder(frame_directory, emit_event=change_input)
+    assert {p: p.read_bytes() for p in previous} == previous
+    assert external.read_bytes() == old_bytes
+    journal.unlink(missing_ok=True)
+    if frame.is_symlink():
+        frame.unlink()
+        saved.rename(frame)
+    current = analyze_folder(frame_directory)
+    assert preview_rename(frame_directory, current.csv_path).plan_id == current.plan_id

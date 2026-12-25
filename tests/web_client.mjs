@@ -127,16 +127,16 @@ function delayRequest(path) {
   globalThis.fetch = (url, options) => {
     if (url !== path) return fetch(url, options);
     globalThis.fetch = fetch;
-    started.resolve();
+    started.resolve(options);
     return result.promise;
   };
   return {started: started.promise, result};
 }
 
-async function changeFolder(returnToFirst) {
+async function changeFolder(returnToFirst, nextFolder = "C:/second") {
   const input = elements.get("folder");
   assert.equal(input.readOnly, false);
-  input.value = "C:/second";
+  input.value = nextFolder;
   input.dispatchEvent(new Event("input"));
   if (returnToFirst) {
     input.value = folder;
@@ -145,6 +145,37 @@ async function changeFolder(returnToFirst) {
   folder = input.value;
   input.dispatchEvent(new Event("blur"));
   await setImmediate();
+}
+
+async function distinctFolderNames(outcome, nextFolder = "C:/\u212A") {
+  folder = "C:/K";
+  workflow = {actions: {undo: true, rebuild: true}, warnings: ["Прежний каталог"]};
+  await click("pick");
+  const previous = {folder, workflow};
+  const {started, result} = delayRequest("/api/refresh");
+  await click("refresh");
+  await started;
+
+  workflow = {actions: {analyze: true}};
+  const request = delayRequest("/api/refresh");
+  await changeFolder(false, nextFolder);
+  assert.equal(elements.get("workflowWarnings").textContent, "");
+  assert.equal(elements.get("undo").disabled, true);
+  const options = await request.started;
+  assert.equal(JSON.parse(options.body).folder, nextFolder);
+  request.result.resolve({ok: true, json: async () => ({folder: nextFolder, workflow})});
+  await setImmediate();
+  assert.equal(elements.get("analyze").disabled, false);
+  if (outcome === "error") finishOldRequest(result, outcome);
+  else result.resolve({ok: true, json: async () => previous});
+  await setImmediate();
+
+  assert.equal(elements.get("folder").value, nextFolder);
+  assert.equal(elements.get("workflowWarnings").textContent, "");
+  assert.equal(elements.get("undo").disabled, true);
+  assert.equal(elements.get("rebuild").disabled, true);
+  assert.equal(elements.get("analyze").disabled, false);
+  assert.doesNotMatch(elements.get("log").textContent, /Прежняя проверка/u);
 }
 
 function finishOldRequest(result, outcome) {
@@ -292,6 +323,48 @@ async function restoringJob(outcome) {
   assert.equal(elements.get("analyze").disabled, false);
 }
 
+async function automaticRefreshError(body) {
+  workflow = {actions: {undo: true, rebuild: true}, warnings: ["Предыдущая проверка"]};
+  const {started, result} = delayRequest("/api/refresh");
+  await click("pick");
+  await started;
+  assert.equal(elements.get("undo").disabled, true);
+  if (body !== undefined) {
+    result.resolve({ok: true, json: async () => body});
+  } else {
+    result.reject(new Error("Сбой автоматической проверки"));
+  }
+  await setImmediate();
+  assert.equal(elements.get("terminalStatus").textContent, "ошибка");
+  assert.equal(elements.get("workflowSummary").textContent, "Требуется обновление");
+  assert.equal(elements.get("workflowWarnings").textContent, "");
+  for (const action of ["analyze", "rename", "undo", "rebuild"]) {
+    assert.equal(elements.get(action).disabled, true);
+  }
+  workflow = {actions: {rename: true}};
+  await click("refresh");
+  assert.equal(elements.get("rename").disabled, false);
+  assert.equal(elements.get("undo").disabled, true);
+}
+
+async function pickVideoAfterRefreshError(field, outcome) {
+  const {started, result} = delayRequest("/api/pick-video");
+  await click(`pick-${field}`);
+  await started;
+  elements.get("folder").dispatchEvent(new Event("blur"));
+  await setImmediate();
+  assert.equal(elements.get("refresh").disabled, true);
+  const path = outcome === "success" ? `${folder}/${field}.mp4` : "";
+  if (outcome === "error") result.reject(new Error("Диалог недоступен"));
+  else result.resolve({ok: true, json: async () => ({path})});
+  await setImmediate();
+  assert.equal(elements.get("refresh").disabled, false);
+  assert.equal(elements.get("pick").disabled, false);
+  assert.equal(elements.get(field).value, path);
+  assert.equal(elements.get("undo").disabled, true);
+  assert.equal(elements.get("rebuild").disabled, true);
+}
+
 async function currentRefreshError() {
   workflow = {actions: {undo: true, rebuild: true}};
   await click("pick");
@@ -306,8 +379,15 @@ async function currentRefreshError() {
   assert.equal(elements.get("rebuild").disabled, true);
   globalThis.fetch = fetchBeforeError;
   workflow = {actions: {analyze: true}};
+  for (const field of ["original-video", "output-video"]) {
+    await pickVideoAfterRefreshError(field, "cancel");
+    await pickVideoAfterRefreshError(field, "error");
+    await pickVideoAfterRefreshError(field, "success");
+  }
   await click("refresh");
   assert.equal(elements.get("analyze").disabled, false);
+  assert.equal(elements.get("undo").disabled, true);
+  assert.equal(elements.get("rebuild").disabled, true);
 }
 
 async function interrupted() {
@@ -374,11 +454,19 @@ function activeJob(id, cursor) {
 
 const scenarios = {
   warnings,
+  distinctFolderSuccess: () => distinctFolderNames("success"),
+  distinctFolderError: () => distinctFolderNames("error"),
+  distinctSpace: () => distinctFolderNames("success", "C:/K\u00a0"),
+  distinctNoBreak: () => distinctFolderNames("error", "C:/K\ufeff"),
   initial: () => checkStage(0, "analyze", "Создать CSV"),
   analyzed: () => checkStage(1, "rename", "Переименовать"),
   sorted: () => checkStage(2, "rebuild", "Собрать MP4"),
   reconnect,
   currentRefreshError,
+  failedPickRefresh: () => automaticRefreshError(),
+  malformedPickRefresh: () => automaticRefreshError({folder}),
+  emptyPickRefresh: () => automaticRefreshError(false),
+  invalidActionPickRefresh: () => automaticRefreshError({workflow: {actions: {undo: true, rebuild: "no"}}}),
   staleAfterUndo,
   clearPendingSuccess: () => clearPendingFolder("success"),
   clearPendingError: () => clearPendingFolder("error"),

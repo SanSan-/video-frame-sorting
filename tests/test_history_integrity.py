@@ -1,0 +1,171 @@
+"""Проверка всей истории перед выбором, просмотром и исполнением операции."""
+
+import os
+from pathlib import Path
+
+import pytest
+
+from frame_sorter.exceptions import TransactionError, ValidationError
+from frame_sorter.io_utils import (
+    STATE_DIRECTORY_NAME,
+    atomic_write_json,
+    metadata_path_for,
+    read_artifact_json,
+    snapshot_digest,
+)
+from frame_sorter.renamer import LOCK_FILE_NAME
+from frame_sorter.service import (
+    analyze_folder,
+    apply_rename,
+    preview_rename,
+    rebuild_video,
+    recover_transaction,
+)
+from frame_sorter.web.workflow import inspect_folder_artifacts
+
+
+def _files(folder: Path) -> dict[Path, bytes]:
+    return {
+        p: p.read_bytes()
+        for p in folder.rglob("*")
+        if p.is_file() and p.name != LOCK_FILE_NAME
+    }
+
+
+def _legacy_journal(path: Path) -> None:
+    journal = read_artifact_json(path)
+    journal["schema_version"] = 1
+    fields = (
+        "kind", "generation", "undo_plan_id", "entry_count", "entries_sha256",
+        "undo_files", "undo_stages",
+    )
+    for field in fields:
+        journal.pop(field, None)
+    atomic_write_json(path, journal)
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("damage", ["size", "sha256", "missing_size", "missing_hash", "float", None])
+def test_legacy_entry_must_match_snapshot(frame_directory: Path, moved: bool, damage: str | None) -> None:
+    folder = frame_directory
+    result = apply_rename(folder, analyze_folder(folder).csv_path)
+    _legacy_journal(result.journal_path)
+    journal = read_artifact_json(result.journal_path)
+    undo = result.undo_csv_path
+    if moved:
+        original = undo
+        undo = original.rename(folder.parent / "restore.csv")
+        metadata_path_for(original).rename(metadata_path_for(undo))
+    assert preview_rename(folder, undo).rename_count == result.renamed_count
+    if damage is None:
+        assert apply_rename(folder, undo).renamed_count == result.renamed_count
+        return
+
+    entry = journal["entries"][-1]
+    if damage == "missing_size":
+        del entry["size"]
+    elif damage == "missing_hash":
+        del entry["sha256"]
+    elif damage == "float":
+        entry["size"] = float(entry["size"])
+    else:
+        entry[damage] = 1 if damage == "size" else "0" * 64
+    atomic_write_json(result.journal_path, journal)
+    before = _files(folder.parent)
+    for operation in (apply_rename, preview_rename):
+        with pytest.raises(ValidationError):
+            operation(folder, undo)
+        assert _files(folder.parent) == before
+    actions = inspect_folder_artifacts(folder)["actions"]
+    assert not actions["undo"] and not actions["rebuild"]
+
+
+def test_modern_entry_checked_even_with_recalculated_digest(frame_directory: Path) -> None:
+    result = apply_rename(frame_directory, analyze_folder(frame_directory).csv_path)
+    journal = read_artifact_json(result.journal_path)
+    journal["entries"][0]["size"] += 1
+    journal["entries_sha256"] = snapshot_digest(journal["entries"])
+    atomic_write_json(result.journal_path, journal)
+    with pytest.raises(ValidationError):
+        preview_rename(frame_directory, result.undo_csv_path)
+
+
+@pytest.mark.parametrize("damage", ["missing", "arbitrary", "lost_history"])
+def test_sort_label_does_not_prove_sort(frame_directory: Path, damage: str) -> None:
+    folder = frame_directory
+    result = apply_rename(folder, analyze_folder(folder).csv_path)
+    restored = apply_rename(folder, result.undo_csv_path)
+    journal = read_artifact_json(restored.journal_path)
+    journal["kind"] = "sort"
+    if damage == "missing":
+        del journal["plan_id"]
+    elif damage == "arbitrary":
+        journal["plan_id"] = "a" * 64
+    else:
+        result.journal_path.unlink()
+        del journal["generation"]
+    atomic_write_json(restored.journal_path, journal)
+    before = _files(folder)
+    actions = inspect_folder_artifacts(folder)["actions"]
+    assert actions == {"analyze": True, "rename": False, "undo": False, "rebuild": False}
+    with pytest.raises(ValidationError):
+        apply_rename(folder, restored.undo_csv_path)
+    assert _files(folder) == before
+    again = apply_rename(folder, analyze_folder(folder).csv_path)
+    preview_rename(folder, again.undo_csv_path)
+
+
+@pytest.mark.parametrize("action", ["refresh", "analyze", "preview", "apply", "rebuild", "recover"])
+def test_inaccessible_journal_listing_blocks_operation(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder)
+    assert preview_rename(folder, plan.csv_path).rename_count > 0
+    state = folder / STATE_DIRECTORY_NAME
+    state.mkdir()
+    atomic_write_json(state / "transaction-hidden.json", {"status": "phase1"})
+    before = _files(folder)
+    scan = os.scandir
+
+    def inaccessible(path):
+        if Path(path) == state:
+            raise PermissionError("Нет доступа к списку")
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", inaccessible)
+        if action == "refresh":
+            workflow = inspect_folder_artifacts(folder)
+            assert workflow["warnings"] and not any(workflow["actions"].values())
+        else:
+            operations = {
+                "analyze": lambda: analyze_folder(folder, folder / "other.csv"),
+                "preview": lambda: preview_rename(folder, plan.csv_path),
+                "apply": lambda: apply_rename(folder, plan.csv_path),
+                "rebuild": lambda: rebuild_video(folder),
+                "recover": lambda: recover_transaction(folder),
+            }
+            with pytest.raises(TransactionError, match="Нет доступа к списку"):
+                operations[action]()
+    assert _files(folder) == before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_new_sort_after_moved_legacy_undo(frame_directory: Path, legacy: bool) -> None:
+    """Потеря прежней местной пары не отменяет доказательство новой сортировки."""
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    _legacy_journal(first.journal_path)
+    external = first.undo_csv_path.rename(folder.parent / "external.csv")
+    metadata_path_for(first.undo_csv_path).rename(metadata_path_for(external))
+    restored = apply_rename(folder, external)
+    latest = apply_rename(folder, analyze_folder(folder).csv_path)
+    if legacy:
+        for i, result in enumerate((first, restored, latest), 1):
+            _legacy_journal(result.journal_path)
+            os.utime(result.journal_path, (i, i))
+    actions = inspect_folder_artifacts(folder)["actions"]
+    assert actions["undo"] and actions["rebuild"]
+    preview_rename(folder, latest.undo_csv_path)
+    apply_rename(folder, latest.undo_csv_path)

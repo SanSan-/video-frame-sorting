@@ -13,7 +13,7 @@ from typing import Any, Iterator
 import pytest
 
 from frame_sorter import video
-from tests.test_video import _install_tools, _probe_payload, _stub_media_tools
+from tests.test_video import _install_tools, _probe_payload, _stub_media_tools, _write_jpeg
 
 _TIMEOUT = 20
 
@@ -86,9 +86,7 @@ def test_concurrent_publication_never_replaces_existing_mp4(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    frames = {"1.jpg": b"jpeg-1", "2.jpg": b"jpeg-2"}
-    for name, data in frames.items():
-        (folder / name).write_bytes(data)
+    frames = {"1.jpg": _write_jpeg(folder / "1.jpg"), "2.jpg": _write_jpeg(folder / "2.jpg", "red")}
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"source")
     output = tmp_path / "result.mp4"
@@ -190,7 +188,7 @@ def test_unsupported_hard_links_never_trigger_unsafe_replacement(
 def checked_movie(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, Any]]:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "0.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "0.jpg")
     (tmp_path / "frames.mp4").write_bytes(b"source")
     source = _probe_payload(["0"], duration="0.040", audio=False)
     output = _probe_payload(["0"], duration="0.040", audio=False)
@@ -260,6 +258,31 @@ def test_replaced_temporary_movie_is_neither_published_nor_deleted(tmp_path: Pat
     assert not (tmp_path / "frames_sorted.mp4").exists()
     remaining, = tmp_path.glob("*.building.mp4")
     assert remaining.read_bytes() == b"foreign"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Открытый список кадров удерживается от удаления в Windows.")
+def test_blocked_manifest_cleanup_reports_path_and_original_error(
+    tmp_path: Path, checked_movie, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder, _ = checked_movie
+    damaged = folder / "0.jpg"
+    damaged.write_bytes(b"not-a-jpeg")
+    line = video._concat_file_line
+    with ExitStack() as readers:
+        def hold_manifest(path: Path) -> str:
+            manifest, = tmp_path.glob("*.ffconcat")
+            readers.enter_context(manifest.open("rb"))
+            return line(path)
+
+        monkeypatch.setattr(video, "_concat_file_line", hold_manifest)
+        with pytest.raises(video.VideoRebuildError, match="JPEG") as caught:
+            video.rebuild_video(folder)
+
+    remaining, = tmp_path.glob("*.ffconcat")
+    assert str(remaining) in str(caught.value)
+    assert damaged.read_bytes() == b"not-a-jpeg"
+    assert (tmp_path / "frames.mp4").read_bytes() == b"source"
+    assert set(tmp_path.iterdir()) == {folder, remaining, tmp_path / "frames.mp4"}
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Открытый файл удерживается от удаления в Windows.")
@@ -365,3 +388,58 @@ def test_unreadable_output_entry_is_not_free(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setattr(Path, "lstat", deny)
     with pytest.raises(video.ValidationError, match="проверить"):
         video._resolve_output_video(tmp_path, tmp_path / "source.mp4", output)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Защита входных файлов Windows.")
+@pytest.mark.parametrize("target", ["manifest", "first", "last", "encoding"])
+def test_video_input_protection_through_encoding(
+    tmp_path: Path, checked_movie, monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
+    from PIL import Image
+    from PIL.PngImagePlugin import PngInfo
+
+    folder, _ = checked_movie
+    _write_jpeg(folder / "1.jpg")
+    media = _probe_payload(["0", "0.04"], duration="0.08", audio=False)
+    _stub_media_tools(monkeypatch, media, media)
+    frames = sorted(folder.glob("*.jpg"))
+    before = {p: p.read_bytes() for p in frames}
+    attempts = []
+
+    def substitute(event: dict) -> None:
+        if event["phase"] != "rebuilding" or target == "encoding":
+            return
+        attempts.append(target)
+        if target == "manifest":
+            manifest, = tmp_path.glob("*.ffconcat")
+            content = manifest.read_bytes()
+            assert b"/0.jpg" in content
+            manifest.write_bytes(content.replace(b"/0.jpg", b"/1.jpg"))
+        else:
+            path = frames[0 if target == "first" else -1]
+            chunks = PngInfo()
+            chunks.add(b"prIv", before[path])
+            Image.new("RGB", (96, 64), "red").save(path, format="PNG", pnginfo=chunks)
+
+    if target == "encoding":
+        encode = video._run_ffmpeg
+
+        def try_to_rewrite(*args):
+            attempts.append(target)
+            for path in [args[1], *frames]:
+                with pytest.raises(PermissionError):
+                    path.write_bytes(b"changed")
+            return encode(*args)
+
+        monkeypatch.setattr(video, "_run_ffmpeg", try_to_rewrite)
+        assert video.rebuild_video(folder).output_video.read_bytes() == b"rebuilt"
+    else:
+        with pytest.raises(video.VideoRebuildError, match="JPEG|Список кадров"):
+            video.rebuild_video(folder, emit_event=substitute)
+        assert not (tmp_path / "frames_sorted.mp4").exists()
+    assert attempts == [target]
+    assert {p: p.read_bytes() for p in frames} == before
+    assert not list(tmp_path.glob("*.ffconcat"))
+    assert not list(tmp_path.glob("*.building.mp4"))
+    for path in frames:
+        path.write_bytes(before[path])

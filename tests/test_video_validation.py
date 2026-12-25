@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from copy import deepcopy
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 from frame_sorter import video
 from tests.test_video import (
@@ -93,6 +96,88 @@ def test_real_ffmpeg_rejects_png_under_jpeg_extension(
         Image.new("RGB", (96, 64), "red").save(two_frame_video / f"{pos}.jpg", format=image_format)
 
     _assert_rejected(two_frame_video, "ffmpeg|JPEG")
+
+
+@_REAL_TOOLS
+@pytest.mark.parametrize("jpeg_container", ["PNG", "TIFF"])
+@pytest.mark.parametrize("position", [0, 1])
+def test_rebuild_rejects_embedded_jpeg_before_encoding(
+    two_frame_video: Path, jpeg_container: str, position: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for index in range(2):
+        Image.new("RGB", (96, 64), "blue").save(two_frame_video / f"{index}.jpg")
+    target = two_frame_video / f"{position}.jpg"
+    image = Image.new("RGB", (96, 64), "red")
+    if jpeg_container == "PNG":
+        chunks = PngInfo()
+        chunks.add(b"prIv", target.read_bytes())
+        image.save(target, format="PNG", pnginfo=chunks)
+    else:
+        image.save(target, format="TIFF", compression="jpeg")
+    with Image.open(target) as decoded:
+        assert decoded.format == jpeg_container
+        decoded.load()
+    assert b"\xff\xd8\xff" in target.read_bytes()
+    encode = Mock(wraps=video._run_ffmpeg)
+    monkeypatch.setattr(video, "_run_ffmpeg", encode)
+
+    _assert_rejected(two_frame_video, "JPEG")
+
+    encode.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Блокировка чтения файла в Windows.")
+@pytest.mark.parametrize("obstacle", ["lock", "directory", "symlink"])
+@pytest.mark.parametrize("position", [1, 2, 3], ids=["first", "next", "repeat"])
+def test_frame_must_be_readable_while_writing_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, obstacle: str, position: int,
+) -> None:
+    import _winapi
+
+    folder = _images(tmp_path, 2)
+    (tmp_path / "frames.mp4").write_bytes(b"source")
+    (tmp_path / ".frame-sort-other.ffconcat").write_bytes(b"other")
+    media = _probe_payload(["0", "0.04"], duration="0.08", audio=False)
+    calls = _stub_media_tools(monkeypatch, media, media)
+    line = video._concat_file_line
+    attempts = 0
+
+    def obstruct(path: Path) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts != position:
+            return line(path)
+        assert len(list(tmp_path.glob("*.ffconcat"))) == 2
+        if obstacle == "lock":
+            handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+            try:
+                with pytest.raises(PermissionError):
+                    path.read_bytes()
+                return line(path)
+            finally:
+                _winapi.CloseHandle(handle)
+        saved = path.rename(path.with_suffix(".saved"))
+        try:
+            if obstacle == "symlink":
+                try:
+                    path.symlink_to(saved)
+                except OSError as exc:
+                    pytest.skip(f"Нет разрешения на создание ссылки: {exc}")
+            else:
+                path.mkdir()
+            return line(path)
+        finally:
+            if obstacle == "symlink":
+                path.unlink(missing_ok=True)
+            else:
+                path.rmdir()
+            saved.rename(path)
+
+    monkeypatch.setattr(video, "_concat_file_line", obstruct)
+    _assert_rejected(folder, "JPEG")
+
+    assert attempts == position
+    assert len(calls) == 1 and "-show_frames" in calls[0]
 
 
 @pytest.mark.parametrize(
@@ -191,7 +276,15 @@ def test_real_ffprobe_partial_decode_cannot_match_fewer_jpegs(tmp_path: Path) ->
 
 
 @_REAL_TOOLS
-def test_real_ffmpeg_cannot_replace_invalid_first_jpeg_with_last_copy(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_locks", [True, False])
+def test_real_ffmpeg_cannot_replace_invalid_first_jpeg_with_last_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_locks: bool,
+) -> None:
+    from contextlib import nullcontext
+
+    if not with_locks:
+        # Проверяем и отказ самого кодировщика, если запись всё-таки дошла до файла.
+        monkeypatch.setattr(video, "_protected_inputs", lambda _: nullcontext())
     # Субтитр продлевает контейнер до 0,5 с при четырёх кадрах общей длительностью 0,16 с.
     captions = tmp_path / "captions.srt"
     captions.write_text("1\n00:00:00,000 --> 00:00:00,500\nDemo\n", encoding="utf-8")
@@ -202,8 +295,34 @@ def test_real_ffmpeg_cannot_replace_invalid_first_jpeg_with_last_copy(tmp_path: 
         "-c:s", "mov_text", str(tmp_path / "frames.mp4"),
     ])
     folder = _images(tmp_path, 4)
-    (folder / "0.jpg").write_bytes(b"not-a-jpeg")
-    _assert_rejected(folder, "ffmpeg")
+    first = folder / "0.jpg"
+    expected = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    protected = with_locks and os.name == "nt"
+    if not protected:
+        expected[first] = b"not-a-jpeg"
+
+    def corrupt_after_manifest(event: dict[str, Any]) -> None:
+        if event["phase"] == "rebuilding":
+            first.write_bytes(b"not-a-jpeg")
+
+    with pytest.raises(video.VideoRebuildError, match="JPEG" if protected else "ffmpeg"):
+        video.rebuild_video(folder, emit_event=corrupt_after_manifest)
+
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == expected
+
+
+def test_jpeg_header_without_full_image_does_not_start_encoder(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = single_frame / "0.jpg"
+    path.write_bytes(path.read_bytes()[:-24])
+    with Image.open(path) as image:
+        assert image.format == "JPEG"
+    media = _probe_payload(["0"], duration="0.04", audio=False)
+    calls = _stub_media_tools(monkeypatch, media, media)
+
+    _assert_rejected(single_frame, "JPEG")
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("side", ["source", "output"])
@@ -233,6 +352,56 @@ def test_video_pts_at_limit_and_absent_pts_use_the_correct_clock(
     _stub_media_tools(monkeypatch, source, output)
 
     assert video.rebuild_video(folder).frame_count == 2
+
+
+@pytest.mark.parametrize(
+    ("rate", "count", "last_pts", "rounded_video_duration", "repair"),
+    [
+        (24000, 3, 4448, None, False),
+        (24000, 3, 4449, None, True),
+        (24000, 3, 4449, "0.128042", True),
+        (44100, 12, 15674, "0.278639", False),
+        (44100, 12, 15675, "0.278639", True),
+    ],
+)
+def test_aac_repair_uses_exact_longest_stream_when_durations_missing(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch, rate: int, count: int,
+    last_pts: int, rounded_video_duration: str | None, repair: bool,
+) -> None:
+    duration = f"{count * 1024 / rate:.6f}"
+    source = _probe_payload(["0"], duration=duration, audio=True, last_duration=duration)
+    video_stream, audio_stream = source["streams"]
+    del source["format"]["duration"], audio_stream["duration"]
+    video_stream.update(duration_ts=count * 1024, time_base=f"1/{rate}")
+    if rounded_video_duration is None:
+        del video_stream["duration"]
+    else:
+        video_stream["duration"] = rounded_video_duration
+    audio_stream.update(sample_rate=rate, time_base=f"1/{rate}")
+    source["streams"].append({"index": 2, "codec_type": "subtitle", "duration": "0.01"})
+    source["frames"].extend(
+        {"media_type": "audio", "stream_index": 1, "nb_samples": 1024, "pts": i * 1024, "duration": 1024}
+        for i in range(count)
+    )
+    output = deepcopy(source)
+    output["streams"][0]["time_base"] = "1/90000"
+    del output["streams"][0]["duration_ts"]
+    output["format"]["duration"] = duration
+    source["frames"][-1]["pts"] = last_pts
+    if not repair:
+        output["frames"][-1]["pts"] = last_pts
+    packets = {
+        "streams": [{"time_base": f"1/{rate}"}],
+        "packets": [{"pts": i * 1024, "dts": i * 1024, "duration": 1024} for i in range(count)],
+    }
+    commands = _stub_media_tools(monkeypatch, source, output, packet_probe=packets)
+
+    result = video.rebuild_video(single_frame)
+
+    assert result.audio_timestamps_repaired is repair
+    assert any("-bsf:a" in command for command in commands) is repair
+    assert any("-show_packets" in command for command in commands) is repair
+    assert result.source_duration_seconds == count * 1024 / rate
 
 
 @pytest.mark.parametrize("broken_packet", [False, True])
@@ -319,3 +488,173 @@ def test_missing_container_duration_and_source_b_frames_still_allow_rebuild(
     _stub_media_tools(monkeypatch, source, output)
 
     assert video.rebuild_video(single_frame).output_duration_seconds == 1
+
+
+@_REAL_TOOLS
+@pytest.mark.parametrize(
+    ("delay_ms", "source_start", "expected_duration", "audio_pts"),
+    [
+        (120, 0, 0.192, ["0.000000", "0.064000", "0.128000"]),
+        (520, 0, 0.192, ["0.000000", "0.064000", "0.128000"]),
+        (0, 10, 0.506, ["0.250000", "0.314000", "0.378000", "0.442000"]),
+    ],
+)
+def test_real_ffmpeg_zeroes_video_delay_and_preserves_audio_start(
+    tmp_path: Path, delay_ms: int, source_start: int, expected_duration: float, audio_pts: list[str],
+) -> None:
+    folder = _images(tmp_path, 4)
+    original = tmp_path / "frames.mp4"
+    # В контрольном файле звуковая дорожка начинается на 250 мс позже видео.
+    # При частоте 16 кГц кодировщик добавляет перед ней пакет AAC длительностью 64 мс.
+    audio_options = ["-output_ts_offset", str(source_start), "-af", "asetpts=PTS+0.314/TB"] if source_start else []
+    _run_real([
+        video._resolve_tool("ffmpeg"), "-nostdin", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=s=96x64:r=25:d=0.16",
+        "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=0.192",
+        *audio_options, "-vf", f"setpts=PTS+{delay_ms // 40}", "-fps_mode", "passthrough",
+        "-c:v", "libx264", "-bf", "0", "-c:a", "aac", str(original),
+    ])
+    before = original.read_bytes()
+
+    result = video.rebuild_video(folder)
+
+    assert result.source_duration_seconds == max((delay_ms + 160) / 1000, expected_duration)
+    assert result.output_duration_seconds == expected_duration
+    assert result.audio_copied and not result.audio_timestamps_repaired
+    output = subprocess.run([
+        video._resolve_tool("ffprobe"), "-v", "error", "-of", "json",
+        "-show_entries", "frame=media_type,pts_time", str(result.output_video),
+    ], capture_output=True, check=True, encoding="utf-8", timeout=15)
+    frames = json.loads(output.stdout)["frames"]
+    assert [f["pts_time"] for f in frames if f["media_type"] == "video"] == [
+        "0.000000", "0.040000", "0.080000", "0.120000",
+    ]
+    assert [f["pts_time"] for f in frames if f["media_type"] == "audio"] == audio_pts
+    assert original.read_bytes() == before
+
+
+def _video_with_audio(start: int, *, delay: str = "0", offset: str = "0") -> dict[str, Any]:
+    data = _aac_with_longer_video(distorted=False)
+    data["format"].update(start_time=str(start), duration=str(1 + video.Decimal(delay)))
+    data["frames"][0]["pts_time"] = str(start + video.Decimal(delay))
+    audio_start = start + video.Decimal(offset)
+    data["streams"][1]["start_time"] = str(audio_start)
+    for frame in data["frames"][1:]:
+        frame["pts_time"] = str(audio_start + video.Decimal(frame["pts_time"]))
+    return data
+
+
+@pytest.mark.parametrize("ticks", [-91, -90, 0, 90, 91, 10800])
+def test_output_cannot_keep_video_delay_even_with_matching_intervals(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch, ticks: int,
+) -> None:
+    source = _video_with_audio(10, delay="0.120")
+    output = _video_with_audio(2)
+    output["frames"][0]["pts"] = 180_000 + ticks
+    _stub_media_tools(monkeypatch, source, output)
+
+    if abs(ticks) <= 90:
+        assert video.rebuild_video(single_frame).output_duration_seconds == 1
+    else:
+        _assert_rejected(single_frame, "первого видеокадра")
+
+
+@pytest.mark.parametrize("use_last_packet", [True, False])
+def test_output_cannot_retain_old_container_duration_after_delay_removal(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch, use_last_packet: bool,
+) -> None:
+    source = _video_with_audio(10, delay="0.520")
+    if use_last_packet:
+        del source["streams"][1]["duration"]
+    output = _video_with_audio(0)
+    output["format"]["duration"] = source["format"]["duration"]
+    _stub_media_tools(monkeypatch, source, output)
+
+    message = _assert_rejected(single_frame, "длительность контейнера")
+
+    assert "получено 1.520 с, ожидалось 1 с" in message
+
+
+@pytest.mark.parametrize("offset", ["0", "0.250"])
+def test_audio_offset_and_container_origin_do_not_change_normalized_video(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch, offset: str,
+) -> None:
+    source = _video_with_audio(10, offset=offset)
+    output = _video_with_audio(0, offset=offset)
+    _stub_media_tools(monkeypatch, source, output)
+
+    result = video.rebuild_video(single_frame)
+
+    assert result.audio_copied and result.output_duration_seconds == 1
+
+
+_MUX_ERROR = (
+    "[mp4 @ 1234] Could not find tag for codec pcm_mulaw in stream #0, "
+    "codec not currently supported in container\n"
+    "[out#0/mp4 @ 5678] Could not write header (incorrect codec parameters ?): Invalid argument\n"
+    "Error opening output file C:\\input\\audio.mp4.\n"
+    "Error opening output files: Invalid argument"
+)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("", video._FailureReason.UNSUPPORTED_FORMAT),
+        (" Failed to open input", video._FailureReason.READ_ERROR),
+        (" Unknown failure", video._FailureReason.OTHER),
+    ],
+)
+def test_secondary_error_on_header_line_is_not_a_mux_diagnostic(
+    suffix: str, expected: video._FailureReason,
+) -> None:
+    diagnostic = "in MP4 support is experimental\rCould not write header: Invalid argument"
+    assert video._failure_reason(diagnostic + suffix) is expected
+
+
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize(
+    ("detail", "rejection"),
+    [
+        ("Failed to open input", "ошибка чтения"),
+        ("File ended prematurely", "ошибка чтения"),
+        ("Input buffer underrun: unexpected end of file", "ошибка чтения"),
+        ("Error opening input", "ошибка чтения"),
+        ("Unexpected end of stream", "ошибка чтения"),
+        ("Could not open input", "ошибка чтения"),
+        ("Input buffer underrun", "ошибка чтения"),
+        ("End of file", "ошибка чтения"),
+        ("Unknown failure", "ffmpeg завершился"),
+        ("Failure obtaining the next chunk", "ffmpeg завершился"),
+        ("Read 3 packets from input file", None),
+        ("Conversion failed!", None),
+    ],
+)
+def test_mixed_audio_diagnostics_control_attempts_and_publication(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch, detail: str, rejection: str | None, first: bool,
+) -> None:
+    source = _aac_with_longer_video(distorted=False)
+    output = deepcopy(source)
+    source["streams"][1]["index"] = 2
+    for frame in source["frames"][1:]:
+        frame["stream_index"] = 2
+    source["streams"].insert(1, {"index": 1, "codec_type": "audio", "codec_name": "pcm_mulaw"})
+    _stub_media_tools(monkeypatch, source, output)
+    run = video.subprocess.run
+    attempts = []
+    stderr = ("\n" + "x" * 8200 + "\n").join((detail, _MUX_ERROR) if first else (_MUX_ERROR, detail))
+
+    def probe(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "-frames:a" in command:
+            attempts.append(command[command.index("-map") + 1])
+            if attempts[-1] == "0:1":
+                return subprocess.CompletedProcess(command, 1, stdout="", stderr=stderr)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(video.subprocess, "run", probe)
+    if rejection is None:
+        assert video.rebuild_video(single_frame).output_video.is_file()
+        assert attempts == ["0:1", "0:2"]
+    else:
+        _assert_rejected(single_frame, rejection)
+        assert attempts == ["0:1"]

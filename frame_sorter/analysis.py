@@ -23,6 +23,7 @@ from frame_sorter.io_utils import (
     expand_user_path,
     frame_snapshot,
     metadata_path_for,
+    protected_frames,
     safe_jpeg_name,
     snapshot_digest,
     validate_frames_directory,
@@ -84,6 +85,30 @@ def analyze_frames(
         total=len(sequence.frames),
         message=f"Найдено кадров: {len(sequence.frames)}.",
     )
+    with protected_frames(sequence):
+        result = _analyze_sequence(
+            sequence, csv_path, metadata_path, active_settings, emit_event, cancel_check,
+        )
+    _emit(
+        emit_event,
+        phase="completed",
+        processed=len(sequence.frames),
+        total=len(sequence.frames),
+        duplicates=result.duplicate_count,
+        csv_path=str(csv_path),
+        message=f"CSV создан: {csv_path}",
+    )
+    return result
+
+
+def _analyze_sequence(
+    sequence: FrameSequence,
+    csv_path: Path,
+    metadata_path: Path,
+    active_settings: AnalysisSettings,
+    emit_event: ProgressCallback | None,
+    cancel_check: CancelCheck | None,
+) -> AnalysisResult:
     thumbnails, hashes, content_hashes, pixel_keys = _load_features(
         sequence,
         active_settings,
@@ -108,6 +133,9 @@ def analyze_frames(
     snapshot = frame_snapshot(sequence, content_hashes)
     snapshot_sha256 = snapshot_digest(snapshot)
     plan_id = sort_plan_id(active_settings, snapshot_sha256, order, sequence.base_transaction_id)
+    _raise_if_cancelled(cancel_check)
+    if validate_frames_directory(sequence.folder) != sequence:
+        raise ValidationError("Каталог кадров изменился во время анализа.")
     _publish_plan(
         sequence,
         csv_path,
@@ -122,7 +150,7 @@ def analyze_frames(
         moved_count,
         metrics,
     )
-    result = AnalysisResult(
+    return AnalysisResult(
         folder=sequence.folder,
         csv_path=csv_path,
         metadata_path=metadata_path,
@@ -139,16 +167,6 @@ def analyze_frames(
         large_edges_before=int(metrics["large_edges_before"]),
         large_edges_after=int(metrics["large_edges_after"]),
     )
-    _emit(
-        emit_event,
-        phase="completed",
-        processed=len(sequence.frames),
-        total=len(sequence.frames),
-        duplicates=len(matches),
-        csv_path=str(csv_path),
-        message=f"CSV создан: {csv_path}",
-    )
-    return result
 
 
 def _load_features(
@@ -436,7 +454,8 @@ def _publish_plan(
     for position, source_index in enumerate(order):
         writer.writerow((position, sequence.frames[source_index].name))
     csv_text = output.getvalue()
-    _check_plan_destination(sequence.folder, csv_path)
+    if _check_plan_destination(sequence.folder, csv_path) != csv_path:
+        raise ValidationError("За время анализа изменился путь результата.")
     atomic_write_text(csv_path, csv_text)
     metadata: dict[str, Any] = {
         "schema_version": 1,
@@ -481,28 +500,41 @@ def _resolve_output_path(
     path = sequence.folder / DEFAULT_PLAN_NAME if output_csv is None else expand_user_path(output_csv)
     if path.suffix.casefold() != ".csv":
         raise ValidationError("Путь результата должен иметь расширение .csv.")
-    _check_plan_destination(sequence.folder, path)
-    return path.parent.resolve(strict=False) / path.name
+    return _check_plan_destination(sequence.folder, path)
 
 
-def _check_plan_destination(folder: Path, path: Path) -> None:
-    """Исключает каталог состояния и обратные пары, в том числе перенесённые."""
-    meta = metadata_path_for(path)
-    if path.is_symlink() or meta.is_symlink():
-        raise ValidationError("Путь результата не должен быть символьной ссылкой.")
-    parent = path.parent.resolve(strict=False)
+def _check_plan_destination(folder: Path, path: Path) -> Path:
+    """Проверяет запрошенное имя и полное имя Windows до выбора соседних метаданных."""
+    try:
+        _check_plan_pair(path)
+        parent = path.parent.resolve(strict=False)
+        try:
+            destination = path.resolve(strict=True)
+        except FileNotFoundError:
+            destination = parent / path.name
+        if destination.name != path.name:
+            _check_plan_pair(destination)
+    except OSError as exc:
+        raise ValidationError(f"Не удалось проверить путь результата {path}: {exc}") from exc
     state = (folder / STATE_DIRECTORY_NAME).resolve(strict=False)
     if parent.is_relative_to(state) or any(
         part.casefold() == STATE_DIRECTORY_NAME for part in (*path.parent.parts, *parent.parts)
     ):
         raise ValidationError("План нельзя записывать в служебный каталог транзакций.")
+    return destination
+
+
+def _check_plan_pair(path: Path) -> None:
+    meta = metadata_path_for(path)
+    if path.is_symlink() or meta.is_symlink():
+        raise ValidationError("Путь результата не должен быть символьной ссылкой.")
+    if path.suffix.casefold() != ".csv":
+        raise ValidationError("Полное имя результата должно иметь расширение .csv.")
     if re.fullmatch(r"frame-sort-undo-[0-9a-f]{32}\.csv", path.name, re.IGNORECASE):
         raise ValidationError("Имя зарезервировано для обратного плана.")
-    if not meta.is_file():
-        return
     try:
         data = json.loads(meta.read_text(encoding="utf-8"))
-    except (ValueError, RecursionError):
+    except (FileNotFoundError, ValueError, RecursionError):
         # Повреждённые метаданные обычного плана допускают повторный анализ.
         return
     if isinstance(data, dict) and data.get("algorithm_version") == UNDO_VERSION:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -554,12 +555,12 @@ def test_failure_writing_prepared_journal(
     before = content_hashes(frame_directory)
     write = renamer.atomic_write_json
 
-    def interrupt(path: Path, data: dict) -> None:
+    def interrupt(path: Path, data: dict, **options) -> None:
         if data.get("status") == "prepared":
             if published:
                 write(path, data)
             raise error("сбой при подготовке журнала")
-        write(path, data)
+        write(path, data, **options)
 
     monkeypatch.setattr(renamer, "atomic_write_json", interrupt)
     expected = KeyboardInterrupt if error is KeyboardInterrupt else TransactionError
@@ -585,6 +586,101 @@ def test_no_moves_still_verifies_every_file(frame_directory: Path) -> None:
     assert content_hashes(frame_directory) == before
     assert not list(frame_directory.glob(".frame-sort-*.tmp"))
     assert preview_rename(frame_directory, result.undo_csv_path).rename_count == 0
+
+
+@pytest.mark.parametrize("operation", ["sort", "no_moves", "undo"])
+@pytest.mark.parametrize(
+    "change", ["before_verification", "after_publication", "extra_jpeg", "writing_journal"]
+)
+def test_jpeg_snapshot_must_stay_current_until_completion(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, operation: str, change: str
+) -> None:
+    csv = analyze_folder(frame_directory).csv_path
+    if operation != "sort":
+        sorted_frames = apply_rename(frame_directory, csv)
+        csv = (
+            sorted_frames.undo_csv_path
+            if operation == "undo"
+            else analyze_folder(frame_directory).csv_path
+        )
+    preview = preview_rename(frame_directory, csv)
+    assert (preview.rename_count == 0) == (operation == "no_moves")
+    original = content_hashes(frame_directory)
+    pairs = set(frame_directory.glob("frame-sort-undo-*"))
+    journals = set(frame_directory.glob(".frame-sort-state/*.json"))
+    write = renamer.atomic_write_json
+    extra = frame_directory / "extra.jpeg"
+
+    def change_frame(path: Path, data: dict, **options) -> None:
+        write(path, data, **options)
+        if change == "writing_journal":
+            return
+        if change == "before_verification":
+            if data.get("status") != "verifying" or "undo_stages" in data:
+                return
+        elif not path.name.endswith(".meta.json"):
+            return
+        alter_target()
+
+    def alter_target() -> None:
+        name = preview.first_changes[0][1] if preview.first_changes else next(iter(original))
+        frame = frame_directory / name
+        if change == "extra_jpeg":
+            extra.write_bytes(frame.read_bytes())
+        else:
+            stat = frame.stat()
+            os.utime(frame, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    write_text = io_utils._write_text
+
+    def change_during_flush(descriptor: int, text: str) -> None:
+        write_text(descriptor, text)
+        if change == "writing_journal" and '"status": "completed"' in text:
+            alter_target()
+
+    monkeypatch.setattr(io_utils, "_write_text", change_during_flush)
+    monkeypatch.setattr(renamer, "atomic_write_json", change_frame)
+    reason = "Набор итоговых JPEG" if change == "extra_jpeg" else "метаданные JPEG"
+    with pytest.raises(TransactionError, match=reason):
+        apply_rename(frame_directory, csv)
+
+    (journal,) = set(frame_directory.glob(".frame-sort-state/*.json")) - journals
+    data = json.loads(journal.read_text(encoding="utf-8"))
+    assert data["status"] == "rolled_back"
+    assert ("undo_stages" in data) == (change != "before_verification")
+    assert set(frame_directory.glob("frame-sort-undo-*")) == pairs
+    assert not list(frame_directory.glob(".frame-sort-*.tmp"))
+    assert content_hashes(frame_directory) == original
+    if change == "extra_jpeg":
+        assert hashlib.sha256(extra.read_bytes()).hexdigest() in original.values()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Проверка защиты файлов Windows")
+@pytest.mark.parametrize("no_moves", [False, True])
+def test_target_jpegs_locked_until_completed(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, no_moves: bool
+) -> None:
+    plan = analyze_folder(frame_directory)
+    if no_moves:
+        apply_rename(frame_directory, plan.csv_path)
+        plan = analyze_folder(frame_directory)
+    write = renamer.atomic_write_json
+    protected = set()
+
+    def try_replace(path: Path, data: dict, **options) -> None:
+        if data.get("status") == "completed":
+            for frame in frame_directory.glob("*.jpg"):
+                destination = frame.with_suffix(".swap")
+                with pytest.raises(PermissionError):
+                    frame.rename(destination)
+                protected.add(frame.name)
+        write(path, data, **options)
+
+    monkeypatch.setattr(renamer, "atomic_write_json", try_replace)
+    result = apply_rename(frame_directory, plan.csv_path)
+    assert (result.renamed_count == 0) == no_moves
+    assert protected == content_hashes(frame_directory).keys()
+    preview_rename(frame_directory, result.undo_csv_path)
 
 
 @pytest.mark.parametrize("same_size", [True, False])
@@ -755,6 +851,81 @@ def _create_recovery_case(
         },
     )
     return folder, journal_path, originals
+
+
+@pytest.fixture
+def similar_directories(tmp_path: Path) -> tuple[Path, Path]:
+    local = tmp_path / "K"
+    external = tmp_path / "K"
+    local.mkdir()
+    try:
+        external.mkdir()
+    except FileExistsError:
+        pytest.skip("Файловая система не различает K и K.")
+    assert not local.samefile(external)
+    return local, external
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_recovery_rejects_journal_in_similar_directory(
+    similar_directories: tuple[Path, Path], automatic: bool
+) -> None:
+    local, external = similar_directories
+    temporary = ".frame-sort-recovery-00000000.tmp"
+    folder, journal, originals = _create_recovery_case(
+        local, "phase1", {temporary: "a", "b.jpg": "b"}
+    )
+    foreign = external / folder.name / journal.parent.name / journal.name
+    foreign.parent.mkdir(parents=True)
+    before = journal.read_bytes()
+    foreign.write_bytes(before)
+    if automatic:
+        saved = journal.rename(folder / "saved.json")
+        try:
+            journal.symlink_to(foreign)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows не разрешила создание символьной ссылки.")
+            raise
+
+    with pytest.raises(TransactionError, match="вне служебного каталога"):
+        renamer.recover_transaction(folder, None if automatic else foreign)
+
+    assert journal.read_bytes() == foreign.read_bytes() == before
+    assert (folder / temporary).read_bytes() == originals["a"]
+    assert (folder / "b.jpg").read_bytes() == originals["b"]
+    assert not (folder / "a.jpg").exists()
+    if automatic:
+        assert journal.is_symlink()
+        journal.unlink()
+        saved.rename(journal)
+    assert renamer.recover_transaction(folder, journal).samefile(journal)
+    assert (folder / "a.jpg").read_bytes() == originals["a"]
+    assert foreign.read_bytes() == before
+
+
+@pytest.mark.parametrize("has_metadata", [True, False])
+def test_legacy_recovery_ignores_unrelated_plan_in_similar_directory(
+    similar_directories: tuple[Path, Path], has_metadata: bool
+) -> None:
+    local, external = similar_directories
+    folder, journal, originals = _create_recovery_case(
+        local, "phase1", {".frame-sort-recovery-00000000.tmp": "a", "b.jpg": "b"}
+    )
+    csv = folder / "plan.csv"
+    csv.write_bytes(b"other")
+    metadata = renamer.metadata_path_for(csv)
+    if has_metadata:
+        renamer.atomic_write_json(metadata, {"plan_id": "other"})
+    data = json.loads(journal.read_text(encoding="utf-8"))
+    data.update(csv_path=str(external / folder.name / csv.name), plan_id="original")
+    renamer.atomic_write_json(journal, data)
+
+    assert renamer.recover_transaction(folder).samefile(journal)
+    assert (folder / "a.jpg").read_bytes() == originals["a"]
+    assert (folder / "b.jpg").read_bytes() == originals["b"]
+    assert csv.read_bytes() == b"other"
+    assert metadata.exists() is has_metadata
 
 
 def _interrupt_after_last_move(
@@ -1053,6 +1224,8 @@ def test_interrupted_undo_write_cleans_only_owned_files(
                 temporary = candidate
                 foreign = temporary.with_suffix(".чужой.tmp")
                 foreign.write_bytes(b"other")
+                if blocked and os.name == "nt":
+                    readers.enter_context(temporary.open("rb"))
                 raise KeyboardInterrupt
         if stage == "descriptor":
             return stat(descriptor)
@@ -1069,7 +1242,7 @@ def test_interrupted_undo_write_cleans_only_owned_files(
         return write_undo_plan(*args, on_stage=register, **kwargs)
 
     def interrupt_stage(file):
-        if temporary is None and file.match(f".frame-sort-undo-*.{part}.*.tmp"):
+        if isinstance(file, Path) and temporary is None and file.match(f".frame-sort-undo-*.{part}.*.tmp"):
             with file.open("rb") as stream:
                 interrupt(stream.fileno())
         return identity(file)
@@ -1079,7 +1252,7 @@ def test_interrupted_undo_write_cleans_only_owned_files(
             raise PermissionError("Файл занят")
         unlink(path, **options)
 
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, ExitStack() as readers:
         if stage == "creation":
             create = io_utils._StagedFile._create
 
@@ -1097,7 +1270,7 @@ def test_interrupted_undo_write_cleans_only_owned_files(
             patch.setattr(renamer, "_file_identity", interrupt_stage)
         else:
             patch.setattr(os, "fsync", interrupt)
-        if blocked:
+        if blocked and os.name != "nt":
             patch.setattr(Path, "unlink", deny_cleanup)
         with pytest.raises(KeyboardInterrupt):
             apply_rename(folder, plan.csv_path)

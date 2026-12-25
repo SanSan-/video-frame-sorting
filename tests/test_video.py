@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -8,10 +9,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image
 
 from frame_sorter import video
 from frame_sorter.exceptions import ValidationError
 from frame_sorter.video import VideoRebuildError, rebuild_video
+
+
+def _write_jpeg(path: Path, color: str = "blue") -> bytes:
+    Image.new("RGB", (96, 64), color).save(path, format="JPEG")
+    return path.read_bytes()
 
 
 def _probe_payload(
@@ -111,6 +118,82 @@ def test_rejects_unconfirmed_mp4_before_audio_selection(
     assert not output.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Защита записи Windows")
+@pytest.mark.parametrize("abort", [False, True])
+def test_original_locked_through_rebuild_and_released_afterwards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abort: bool,
+) -> None:
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    _write_jpeg(folder / "one.jpg")
+    source = tmp_path / "frames.mp4"
+    source.write_bytes(b"source")
+    other = tmp_path / "other.mp4"
+    other.write_bytes(b"other")
+    payload = _probe_payload(["0.000"], duration="0.040", audio=True)
+    payload["frames"].append(
+        {"media_type": "audio", "stream_index": 1, "nb_samples": 1920, "pts_time": "0"},
+    )
+    _stub_media_tools(monkeypatch, payload, payload)
+    phases = []
+
+    def attempt_change(event: dict[str, Any]) -> None:
+        if event["phase"] not in ("probing", "rebuilding"):
+            return
+        phases.append(event["phase"])
+        with pytest.raises(PermissionError):
+            other.replace(source)
+        with pytest.raises(PermissionError):
+            source.write_bytes(b"changed")
+        if abort and event["phase"] == "rebuilding":
+            raise VideoRebuildError("Отказ при сборке")
+
+    if abort:
+        with pytest.raises(VideoRebuildError, match="Отказ при сборке"):
+            rebuild_video(folder, emit_event=attempt_change)
+    else:
+        assert rebuild_video(folder, emit_event=attempt_change).audio_copied
+    assert "probing" in phases and "rebuilding" in phases
+    assert source.read_bytes() == b"source"
+    assert (tmp_path / "frames_sorted.mp4").exists() is not abort
+    other.replace(source)
+    assert source.read_bytes() == b"other"
+
+
+@pytest.mark.parametrize("directory", ["error", "partial file"])
+@pytest.mark.parametrize("read_failure", [False, True])
+def test_audio_selection_distinguishes_file_names_from_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str, read_failure: bool,
+) -> None:
+    path = tmp_path / directory
+    path.mkdir()
+    monkeypatch.setattr(video.tempfile, "tempdir", str(path))
+    attempts = []
+
+    def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        attempts.append(_option(command, "-map"))
+        if len(attempts) > 1:
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        message = (
+            "codec not currently supported in container\n"
+            f"Error opening output file {command[-1]}.\n"
+        )
+        if read_failure:
+            message += f"Failed to open input {command[command.index('-i') + 1]}."
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr=message)
+
+    monkeypatch.setattr(video.subprocess, "run", fake_run)
+    streams = ({"index": 1}, {"index": 2})
+    source = path / "input.mp4"
+    if read_failure:
+        with pytest.raises(VideoRebuildError, match="Failed to open input"):
+            video._select_audio_stream(source, streams, "ffmpeg")
+        assert attempts == ["0:1"]
+    else:
+        assert video._select_audio_stream(source, streams, "ffmpeg") == streams[1]
+        assert attempts == ["0:1", "0:2"]
+
+
 def test_rebuild_uses_natural_order_and_publishes_verified_mp4(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -118,7 +201,7 @@ def test_rebuild_uses_natural_order_and_publishes_verified_mp4(
     folder = tmp_path / "Кадры O'Brien"
     folder.mkdir()
     for name in ("frame10.jpg", "frame2.jpeg", "frame1.jpg"):
-        (folder / name).write_bytes(name.encode("utf-8"))
+        _write_jpeg(folder / name)
     original = tmp_path / f"{folder.name}.mp4"
     original.write_bytes(b"original")
     source_payload = _probe_payload(
@@ -275,7 +358,7 @@ def test_silent_rebuild_uses_container_limit_but_verifies_video_duration(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "one.jpg")
     (tmp_path / "frames.mp4").write_bytes(b"original")
     source = _probe_payload(["0"], duration="2", audio=False, last_duration="2")
     source["format"]["duration"] = "3"
@@ -301,7 +384,7 @@ def test_inconsistent_aac_timestamps_trigger_sample_preserving_normalization(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"one")
+    _write_jpeg(folder / "one.jpg")
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"source")
     source_payload = _probe_payload(["0.000"], duration="52.416000", audio=True)
@@ -461,7 +544,7 @@ def test_audio_selection_preserves_first_compatible_stream_or_rejects_all(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "one.jpg")
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"source")
     payload = _probe_payload(["0.000"], duration="0.040", audio=False)
@@ -533,32 +616,74 @@ def test_audio_selection_preserves_first_compatible_stream_or_rejects_all(
     assert original.read_bytes() == b"source"
 
 
+def test_unsupported_output_error_does_not_turn_a_separate_read_count_into_failure() -> None:
+    message = (
+        "Read 3 packets from input file\n"
+        "codec not currently supported in container\n"
+        "Error opening output file"
+    )
+    assert video._failure_reason(message) is video._FailureReason.UNSUPPORTED_FORMAT
+
+
+def _mixed_audio_failures() -> list:
+    unsupported = "codec not currently supported in container"
+    padding = "\n" + "x" * 8200 + "\n"
+    return [
+        pytest.param(
+            padding.join((issue, unsupported) if issue_first else (unsupported, issue)),
+            "ошибка чтения",
+            id=f"{label}-{'first' if issue_first else 'last'}",
+        )
+        for label, issue in (
+            ("input", "Cannot read input file"),
+            ("demuxer", "Error retrieving a packet from demuxer: Permission denied"),
+            ("packet", "Error retrieving a packet from demuxer: Unspecified failure"),
+            ("open", "Could not open input file"),
+            ("read", "Unable to read frame"),
+            ("buffer", "Reading input buffer failed."),
+            ("avformat", "Failed to avformat_open_input 'original.mp4'"),
+            ("packet-read", "Read data packet failed!"),
+            ("packet-error", "Read packet error!"),
+            ("demux", "Error during demuxing: Unknown error"),
+            ("corrupt", "Corrupt input packet in stream 2"),
+            ("parse", "Error parsing input file original.mp4"),
+            ("processing", "Failed processing input: Unknown error"),
+            ("seek", "Unable to seek to the next packet"),
+            ("truncated", "Truncated packet or corrupt tile size"),
+            ("invalid", "Discarding invalid packet"),
+            ("retrieving", "Error retrieving a packet"),
+            ("opening", "Error while opening input: Unknown error"),
+        )
+        for issue_first in (False, True)
+    ]
+
+
 @pytest.mark.parametrize(
     ("failure", "message"),
     [
-        ("Invalid data found when processing input", "Invalid data"),
-        ("unknown failure", "unknown failure"),
-        ("timeout", "ffmpeg не завершился за отведённое время"),
-        ("launch", "Не удалось запустить ffmpeg"),
-        (
+        pytest.param("Invalid data found when processing input", "Invalid data", id="corrupt-data"),
+        pytest.param("unknown failure", "unknown failure", id="unknown"),
+        pytest.param("timeout", "ffmpeg не завершился за отведённое время", id="timeout"),
+        pytest.param("launch", "Не удалось запустить ffmpeg", id="launch"),
+        pytest.param(
             "codec not currently supported in container\nError reading input file",
-            "ошибка чтения",
+            "ошибка чтения", id="read-error",
         ),
-        (
+        pytest.param(
             "Invalid data found when processing input\n" + "x" * 8200
             + "\ncodec not currently supported in container",
-            "ошибка чтения",
+            "ошибка чтения", id="long-read-error",
         ),
-        ("Input/output error\ncodec not currently supported in container", "ошибка чтения"),
+        pytest.param("Input/output error\ncodec not currently supported in container", "ошибка чтения", id="io-error"),
+        *_mixed_audio_failures(),
     ],
-    ids=["corrupt-data", "unknown", "timeout", "launch", "read-error", "long-read-error", "io-error"],
 )
 def test_audio_probe_failure_does_not_skip_to_another_track(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, message: str,
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "one.jpg")
     source = tmp_path / "frames.mp4"
     source.write_bytes(b"source")
     payload = _probe_payload(["0.000"], duration="0.040", audio=True)
@@ -666,7 +791,7 @@ def test_rebuild_rejects_unverified_audio_samples_before_publication(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "one.jpg")
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"original")
     source = _aac_with_longer_video(distorted=False)
@@ -726,7 +851,7 @@ def test_output_verification_rejects_lost_audio_frames() -> None:
 def test_single_frame_requires_measured_duration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known: bool
 ) -> None:
-    (tmp_path / "one.jpg").write_bytes(b"jpeg")
+    _write_jpeg(tmp_path / "one.jpg")
     original = tmp_path / "source.mp4"
     original.write_bytes(b"source")
     output = tmp_path / "new.mp4"
@@ -753,7 +878,7 @@ def test_missing_or_zero_last_interval_blocks_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str | None
 ) -> None:
     for index in (1, 2):
-        (tmp_path / f"frame{index}.jpg").write_bytes(b"jpeg")
+        _write_jpeg(tmp_path / f"frame{index}.jpg")
     original = tmp_path / "source.mp4"
     original.write_bytes(b"source")
     output = tmp_path / "new.mp4"
@@ -796,7 +921,7 @@ def test_manifest_cleanup_on_inaccessible_frame(
     original.write_bytes(b"source")
     (tmp_path / ".frame-sort-other.ffconcat").write_bytes(b"other")
     for index in range(3):
-        (tmp_path / f"frame{index}.jpg").write_bytes(b"jpeg")
+        _write_jpeg(tmp_path / f"frame{index}.jpg")
     before = {p: p.read_bytes() for p in tmp_path.iterdir()}
     media = _probe_payload(["0", "0.04", "0.08"], duration="0.12", audio=False)
     commands = _stub_media_tools(monkeypatch, media, media)
@@ -1018,8 +1143,8 @@ def test_source_frame_count_must_equal_jpeg_count(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "b.jpg").write_bytes(b"b")
-    (folder / "a.jpeg").write_bytes(b"a")
+    _write_jpeg(folder / "b.jpg")
+    _write_jpeg(folder / "a.jpeg")
     (tmp_path / "frames.mp4").write_bytes(b"source")
     payload = _probe_payload(["0.000"], duration="0.040", audio=False)
     commands: list[list[str]] = []
@@ -1050,8 +1175,8 @@ def test_failed_output_verification_removes_all_temporary_files(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"1")
-    (folder / "two.jpg").write_bytes(b"2")
+    _write_jpeg(folder / "one.jpg")
+    _write_jpeg(folder / "two.jpg")
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"source")
     source_payload = _probe_payload(
@@ -1098,7 +1223,7 @@ def test_existing_or_source_output_is_never_overwritten(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "one.jpg")
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"source")
     output = original if same_as_source else tmp_path / "already.mp4"
@@ -1304,7 +1429,7 @@ def _assert_copied_audio_rejected(
     folder = tmp_path / "frames"
     folder.mkdir()
     image = folder / "one.jpg"
-    image.write_bytes(b"jpeg")
+    before = _write_jpeg(image)
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"source")
     unrelated = tmp_path / "other.mp4"
@@ -1315,7 +1440,7 @@ def _assert_copied_audio_rejected(
         rebuild_video(folder)
 
     assert all("-show_packets" not in command for command in commands)
-    assert original.read_bytes() == b"source" and image.read_bytes() == b"jpeg"
+    assert original.read_bytes() == b"source" and image.read_bytes() == before
     assert unrelated.read_bytes() == b"other"
     assert set(tmp_path.iterdir()) == {folder, original, unrelated}
 
@@ -1405,7 +1530,7 @@ def test_copied_audio_compares_seconds_from_container_start(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "one.jpg")
     (tmp_path / "frames.mp4").write_bytes(b"source")
     source = _copied_audio_payload("10", "1/16000", ("10.250", "10.314", "10.378"))
     output = _copied_audio_payload("2", "1/32000", ("2.250", "2.315", "2.377"))
@@ -1421,7 +1546,7 @@ def test_copied_audio_compares_seconds_from_container_start(
 def test_plain_aac_copy_skips_packet_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "one.jpg")
     (tmp_path / "frames.mp4").write_bytes(b"source")
     payload = _aac_with_longer_video(distorted=False)
     commands = _stub_media_tools(monkeypatch, payload, payload)
@@ -1462,7 +1587,7 @@ def test_rebuild_rejects_unverified_aac_packets(
     folder = tmp_path / "frames"
     folder.mkdir()
     image = folder / "one.jpg"
-    image.write_bytes(b"jpeg")
+    before = _write_jpeg(image)
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"source")
     source = _aac_with_longer_video(distorted=True)
@@ -1475,7 +1600,7 @@ def test_rebuild_rejects_unverified_aac_packets(
     if error == "длительность пакета AAC":
         assert "получено 0.048 с, ожидалось 0.064 с, разница 0.016 с, допуск 0 с" in str(caught.value)
     assert any("-bsf:a" in command for command in commands)
-    assert original.read_bytes() == b"source" and image.read_bytes() == b"jpeg"
+    assert original.read_bytes() == b"source" and image.read_bytes() == before
     assert set(tmp_path.iterdir()) == {folder, original}
 
 
@@ -1484,7 +1609,7 @@ def test_longer_video_cannot_hide_unrepaired_aac_end(
 ) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"jpeg")
+    before = _write_jpeg(folder / "one.jpg")
     original = tmp_path / "frames.mp4"
     original.write_bytes(b"source")
     payload = _aac_with_longer_video(distorted=True)
@@ -1497,7 +1622,7 @@ def test_longer_video_cannot_hide_unrepaired_aac_end(
         rebuild_video(folder)
 
     assert original.read_bytes() == b"source"
-    assert (folder / "one.jpg").read_bytes() == b"jpeg"
+    assert (folder / "one.jpg").read_bytes() == before
     assert set(tmp_path.iterdir()) == {folder, original}
 
 
@@ -1561,7 +1686,7 @@ def test_real_ffmpeg_repairs_aac_without_reencoding(tmp_path: Path) -> None:
 def test_repaired_aac_uses_output_time_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "one.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "one.jpg")
     (tmp_path / "frames.mp4").write_bytes(b"source")
     packet_probe = {
         "streams": [{"time_base": "1/8000"}],
@@ -1583,8 +1708,6 @@ def test_repaired_aac_uses_output_time_base(tmp_path: Path, monkeypatch: pytest.
     reason="FFmpeg не установлен",
 )
 def test_real_ffmpeg_rejects_matroska_named_mp4(tmp_path: Path) -> None:
-    from PIL import Image
-
     original = tmp_path / "source.mp4"
     output = tmp_path / "result.mp4"
     Image.new("RGB", (96, 64)).save(tmp_path / "one.jpg")

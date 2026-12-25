@@ -57,7 +57,8 @@ class FakeService:
             "undo_csv_path": str(undo_csv),
         }
 
-    def rebuild_video(self, folder, original_video, output_video, *, emit_event):
+    def rebuild_sorted_video(self, folder, original_video, output_video, *, undo_csv, expected, emit_event):
+        assert undo_csv.parent == folder and expected.kind == "undo"
         emit_event({"phase": "encoding", "processed": 3, "total": 4})
         emit_event(
             {
@@ -94,7 +95,9 @@ def _write_sort_journal(
     *,
     source_csv: Path | None = None,
 ) -> Path:
-    from frame_sorter.models import FrameSequence
+    from frame_sorter.analysis import sort_plan_id
+    from frame_sorter.io_utils import snapshot_digest
+    from frame_sorter.models import AnalysisSettings, FrameSequence
     from frame_sorter.renamer import _write_undo_plan
 
     sequence = FrameSequence(folder, (), (), "test")
@@ -109,6 +112,7 @@ def _write_sort_journal(
                 "transaction_id": transaction_id,
                 "entries": [],
                 "kind": "sort",
+                "plan_id": sort_plan_id(AnalysisSettings(), snapshot_digest([]), [], None),
                 "undo_plan_id": plan_id,
                 "status": "completed",
                 "folder": str(folder.resolve()),
@@ -460,6 +464,105 @@ def _transaction_files(folder: Path) -> dict[Path, bytes]:
         for path in folder.rglob("*")
         if path.is_file() and path.name != ".frame-sort.lock"
     }
+
+
+def _damage_journal_path(journal: Path, field: str) -> None:
+    from frame_sorter.io_utils import atomic_write_json
+
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    original = record[field]
+    record[field] = original + "\x00" if field == "folder" else original[:-4] + "\x00.csv"
+    atomic_write_json(journal, record)
+
+
+@pytest.mark.parametrize("field", ["folder", "csv_path", "undo_csv_path"])
+@pytest.mark.parametrize("older", [False, True])
+def test_damaged_journal_blocks_new_plan(frame_directory: Path, field: str, older: bool) -> None:
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    last = apply_rename(folder, first.undo_csv_path)
+    analyze_folder(folder)
+    assert web_app.inspect_folder_artifacts(folder)["actions"]["rename"]
+    damaged = first.journal_path if older else last.journal_path
+    _damage_journal_path(damaged, field)
+    before = _transaction_files(folder)
+
+    assert _web_action(folder, "rename") == "failed"
+    assert _web_action(folder, "analyze") == "failed"
+    response = TestClient(web_app.app).post("/api/refresh", headers=ORIGIN, json={"folder": str(folder)})
+    assert response.status_code == 200
+    state = response.json()["workflow"]
+    assert not any(state["actions"].values())
+    assert any(damaged.name in warning and field in warning for warning in state["warnings"])
+    assert _transaction_files(folder) == before
+
+
+@pytest.mark.parametrize("operation", ["undo", "rebuild"])
+def test_earlier_journal_blocks_direct_web_action(frame_directory: Path, operation: str) -> None:
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    earlier = apply_rename(folder, analyze_folder(folder).csv_path)
+    apply_rename(folder, analyze_folder(folder).csv_path)
+    assert web_app.inspect_folder_artifacts(folder)["actions"][operation]
+    _damage_journal_path(earlier.journal_path, "csv_path")
+    before = _transaction_files(folder)
+
+    assert _web_action(folder, operation) == "rejected"
+    assert _transaction_files(folder) == before
+
+
+@pytest.mark.parametrize("operation", ["undo", "rename"])
+def test_web_rechecks_all_journals_after_lock(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    from frame_sorter import renamer
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    earlier = apply_rename(folder, analyze_folder(folder).csv_path)
+    apply_rename(folder, analyze_folder(folder).csv_path)
+    if operation == "rename":
+        analyze_folder(folder)
+    apply_locked = renamer._apply_locked
+    before = {}
+
+    def damage_after_lock(*args, **kwargs):
+        _damage_journal_path(earlier.journal_path, "undo_csv_path")
+        before.update(_transaction_files(folder))
+        return apply_locked(*args, **kwargs)
+
+    monkeypatch.setattr(renamer, "_apply_locked", damage_after_lock)
+    assert _web_action(folder, operation) == "failed"
+    assert before and _transaction_files(folder) == before
+
+
+def test_cli_refuses_damaged_history(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from frame_sorter import cli
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    earlier = apply_rename(folder, analyze_folder(folder).csv_path)
+    latest = apply_rename(folder, analyze_folder(folder).csv_path)
+    plan = analyze_folder(folder)
+    _damage_journal_path(earlier.journal_path, "csv_path")
+    before = _transaction_files(folder)
+    monkeypatch.setattr(cli, "setup_logging", lambda: logging.getLogger("test_cli_history"))
+    commands = [["analyze"], ["rebuild", "--output-video", str(folder / "result.mp4")]]
+    for csv in (latest.undo_csv_path, plan.csv_path):
+        commands.extend([[action, "--csv", str(csv)] for action in ("preview", "apply")])
+
+    for command in commands:
+        caplog.clear()
+        assert cli.main([*command, "--folder", str(folder)]) == 1
+        assert earlier.journal_path.name in caplog.text
+        assert _transaction_files(folder) == before
 
 
 def test_web_operation_rejects_undo_instead_of_sort(frame_directory: Path) -> None:
@@ -1082,12 +1185,12 @@ def test_web_rejects_foreign_metadata_in_legacy_undo_history(
     renamed.undo_csv_path.unlink()
     copyfile(metadata_path_for(restored.undo_csv_path), metadata_path_for(renamed.undo_csv_path))
 
-    service = FakeService()
-    monkeypatch.setattr(web_app.service_api, "rebuild_video", service.rebuild_video)
+    from frame_sorter import service
+
+    monkeypatch.setattr(service, "rebuild_sequence", lambda *_: pytest.fail("Запущена сборка"))
     before = _transaction_files(folder)
     result = _web_action(folder, action)
     assert _transaction_files(folder) == before
-    assert not service.rebuild_calls
     assert result == "rejected"
 
 
@@ -1124,3 +1227,101 @@ def test_rebuild_rejects_dangling_output_link(
         assert response.status_code == 409
     assert output.is_symlink() and not output.readlink().exists()
     assert not service.rebuild_calls
+
+
+@pytest.mark.parametrize("failure", ["changed", "write", "probe"])
+def test_web_rebuild_frees_copies_on_failure(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from frame_sorter import service
+    from tests.conftest import content_hashes
+
+    folder = frame_directory
+    transaction = service.apply_rename(folder, service.analyze_folder(folder).csv_path)
+    before = content_hashes(folder)
+    copies = []
+    copy = service.shutil.copyfileobj
+
+    def copy_with_failure(source, target) -> None:
+        copies.append(Path(target.name))
+        if failure == "write" and len(copies) == 2:
+            raise OSError("Диск заполнен")
+        copy(source, target)
+        if failure == "changed":
+            target.write(b"changed")
+
+    monkeypatch.setattr(service.shutil, "copyfileobj", copy_with_failure)
+    if failure != "probe":
+        monkeypatch.setattr(service, "rebuild_sequence", lambda *_: pytest.fail("Запущена сборка"))
+    assert _web_action(folder, "rebuild") == "failed"
+    assert copies and not copies[0].parent.exists()
+    assert content_hashes(folder) == before
+    assert not list(folder.parent.glob("*.mp4"))
+    service.apply_rename(folder, transaction.undo_csv_path)
+
+
+def test_web_rebuild_keeps_confirmed_order_after_cli_undo(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    import subprocess
+    import time
+
+    import numpy as np
+
+    from frame_sorter import service
+    from tests.conftest import content_hashes
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("Требуются FFmpeg и ffprobe.")
+    folder = frame_directory
+    original = folder.with_suffix(".mp4")
+    subprocess.run([
+        ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "testsrc2=size=96x64:rate=25:duration=0.48", "-an", "-c:v", "libx264", original,
+    ], check=True, timeout=15)
+    initial = content_hashes(folder)
+    transaction = service.apply_rename(folder, service.analyze_folder(folder).csv_path)
+    sorted_hashes = content_hashes(folder)
+    assert sorted_hashes != initial
+    preview = service.preview_rename
+    encode = service.rebuild_sequence
+    copies = []
+
+    def undo_after_preview(*args, **kwargs):
+        checked = preview(*args, **kwargs)
+        service.apply_rename(folder, transaction.undo_csv_path)
+        return checked
+
+    def inspect_copy(sequence, *args):
+        copies.append(sequence.frames[0].path.parent)
+        assert copies[0] != folder and content_hashes(copies[0]) == sorted_hashes
+        assert content_hashes(folder) == initial
+        return encode(sequence, *args)
+
+    monkeypatch.setattr(service, "preview_rename", undo_after_preview)
+    monkeypatch.setattr(service, "rebuild_sequence", inspect_copy)
+    client = TestClient(web_app.app)
+    data = {"folder": str(folder), "confirm": True}
+    post = client.post("/api/rebuild", headers=ORIGIN, json=data)
+    assert post.status_code == 202
+    deadline = time.monotonic() + 30
+    while True:
+        job = client.get("/api/job/" + post.json()["job_id"]).json()
+        if job["terminal"]:
+            break
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    assert job["status"] == "completed", job.get("error")
+    assert not copies[0].exists() and job["result"]["folder"] == str(folder)
+    assert client.post("/api/rebuild", headers=ORIGIN, json=data).status_code == 409
+    decoded = subprocess.run([
+        ffmpeg, "-nostdin", "-v", "error", "-i", job["result"]["output_video"],
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ], check=True, capture_output=True, timeout=15).stdout
+    images = np.frombuffer(decoded, dtype=np.uint8).reshape((-1, 64, 96, 3))
+    # Возвратный кадр с жёлтым прямоугольником должен оказаться третьим, а не девятым.
+    centers = [np.nonzero((p[:, :, 0] > 200) & (p[:, :, 2] < 120))[1].mean() for p in images]
+    expected = [10.5 + 3 * i for i in (0, 1, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11)]
+    np.testing.assert_allclose(centers, expected, atol=0.5)

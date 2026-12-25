@@ -8,7 +8,9 @@ import io
 import json
 import ntpath
 import os
+import re
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable, NoReturn
 
@@ -33,9 +35,11 @@ from frame_sorter.io_utils import (
     read_artifact_json,
     safe_jpeg_name,
     snapshot_digest,
+    transaction_journals,
     validate_frames_directory,
 )
 from frame_sorter.models import AnalysisSettings, FrameSequence, RenamePreview, RenameResult
+from frame_sorter.windows_files import mark_for_deletion, read_lock, windows_file
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 LOCK_FILE_NAME = ".frame-sort.lock"
@@ -56,11 +60,17 @@ TARGET_ROLLBACK_PHASES = frozenset(
 )
 
 
+CaptureFrames = Callable[[FrameSequence, dict[str, str]], None]
+
+
 def preview_rename(
-    folder: str | Path, csv_path: str | Path, *, expected: PlanExpectation | None = None
+    folder: str | Path, csv_path: str | Path, *, expected: PlanExpectation | None = None,
+    capture: CaptureFrames | None = None,
 ) -> RenamePreview:
     """Полностью проверяет план без изменения исходных файлов."""
     sequence, plan, metadata = _validated_plan(folder, csv_path, expected, preview=True)
+    if capture is not None:
+        capture(sequence, {item["name"]: item["sha256"] for item in metadata["snapshot"]})
     changes = [(source, target) for source, target in plan if source != target]
     return RenamePreview(
         folder=sequence.folder,
@@ -105,7 +115,7 @@ def recover_transaction(folder: str | Path, journal_path: str | Path | None = No
             if journal.name != f"transaction-{data.get('transaction_id')}.json":
                 raise TransactionError("Идентификатор транзакции не соответствует журналу.")
             entries = _journal_entries(root, data)
-            _rollback_transaction(journal, data, entries, status)
+            _rollback_transaction(root, journal, data, entries, status)
             data["recovered"] = True
             atomic_write_json(journal, data)
             return journal
@@ -138,7 +148,6 @@ def _apply_locked(
             sequence,
             plan,
             metadata,
-            transaction_id,
             journal_path,
             journal,
             entries,
@@ -224,7 +233,6 @@ def _execute_transaction(
     sequence: FrameSequence,
     plan: list[tuple[str, str]],
     metadata: dict[str, Any],
-    transaction_id: str,
     journal_path: Path,
     journal: dict[str, Any],
     entries: list[dict[str, Any]],
@@ -252,36 +260,60 @@ def _execute_transaction(
     )
     _start_phase(journal_path, journal, "verifying")
     _ensure_temporary_names_available(folder, entries)
-    snapshot = _verify_targets(folder, plan, metadata["snapshot"])
+    return _publish_undo_pair(sequence, plan, metadata["snapshot"], journal_path, journal)
+
+
+def _publish_undo_pair(
+    sequence: FrameSequence,
+    plan: list[tuple[str, str]],
+    original_snapshot: list[dict[str, Any]],
+    journal_path: Path,
+    journal: dict[str, Any],
+) -> Path:
+    """Удерживает проверенные JPEG и обратную пару до записи завершённого журнала."""
+    def prepare_undo_file(temporary: Path, destination: Path) -> None:
+        # После аварийной остановки до регистрации имя известно, но удалять файл ещё нельзя.
+        journal.setdefault("undo_stages", {})[destination.name] = temporary.name
+        atomic_write_json(journal_path, journal)
 
     def record_undo_file(temporary: Path, destination: Path, descriptor: int) -> None:
-        # При прерывании до публикации откату нужен идентификатор открытого файла.
         owned = journal.setdefault("undo_files", {})
         if temporary.name in owned:
             return
-        try:
-            info = os.fstat(descriptor)
-            identity = [info.st_dev, info.st_ino]
-            owned[temporary.name] = identity
-        except OSError:
-            owned[temporary.name] = _file_identity(temporary)
-            raise
+        identity = _file_identity(descriptor)
+        owned[temporary.name] = identity
         if _file_identity(temporary) != identity:
             raise TransactionError("Временный файл обратного плана подменён.")
         owned[destination.name] = identity
         atomic_write_json(journal_path, journal)
 
-    undo_csv, undo_plan_id = _write_undo_plan(
-        sequence,
-        plan,
-        snapshot,
-        transaction_id=transaction_id,
-        folder=folder,
-        on_stage=record_undo_file,
-    )
-    journal["undo_csv_path"] = str(undo_csv)
-    journal["undo_plan_id"] = undo_plan_id
-    _set_status(journal_path, journal, "completed")
+    def verify_undo_file(path: Path, text: str) -> None:
+        if os.name == "nt":
+            locks.enter_context(read_lock(path))
+        if _file_identity(path) != journal["undo_files"][path.name]:
+            raise TransactionError(f"Файл обратного плана подменён: {path.name}")
+        if file_sha256(path) != hashlib.sha256(text.encode("utf-8")).hexdigest():
+            raise TransactionError(f"Содержимое обратного плана изменилось: {path.name}")
+
+    with ExitStack() as locks:
+        snapshot = _verify_targets(sequence.folder, plan, original_snapshot, locks)
+        undo_csv, undo_plan_id = _write_undo_plan(
+            sequence,
+            plan,
+            snapshot,
+            transaction_id=journal["transaction_id"],
+            folder=sequence.folder,
+            on_stage=record_undo_file,
+            on_prepare=prepare_undo_file,
+            on_publish=verify_undo_file,
+        )
+        journal["undo_csv_path"] = str(undo_csv)
+        journal["undo_plan_id"] = undo_plan_id
+        # Windows допускает изменение времени даже при запрете записи и замены файла.
+        _set_status(
+            journal_path, journal, "completed",
+            before_replace=lambda: _check_target_metadata(sequence.folder, snapshot),
+        )
     return undo_csv
 
 
@@ -319,6 +351,7 @@ def _rollback_after_failure(
         return None
     try:
         _rollback_transaction(
+            folder,
             journal_path,
             journal,
             _journal_entries(folder, journal),
@@ -363,7 +396,7 @@ def _validated_plan(
     sequence = validate_frames_directory(folder)
     plan_path = _resolve_csv(csv_path)
     if expected is not None and (
-        plan_path.parent != sequence.folder or metadata_path_for(plan_path).is_symlink()
+        str(plan_path.parent) != str(sequence.folder) or metadata_path_for(plan_path).is_symlink()
     ):
         raise ValidationError("Для веб-операции нужна местная пара плана.")
     try:
@@ -387,7 +420,19 @@ def _validated_plan(
 
 def check_sort_candidate(path: Path, metadata: dict[str, Any]) -> None:
     """Проверяет привязку повторного анализа по местной паре без чтения JPEG."""
-    rows = sorted(_read_csv_rows(path.read_bytes()))
+    csv_bytes = path.read_bytes()
+    snapshot = metadata.get("snapshot")
+    if (
+        not metadata.get("plan_id")
+        or metadata.get("algorithm_version") != ALGORITHM_VERSION
+        or metadata.get("settings") != AnalysisSettings().to_dict()
+        or metadata.get("folder") != str(path.parent)
+        or not isinstance(snapshot, list)
+        or metadata.get("snapshot_sha256") != snapshot_digest(snapshot)
+        or metadata.get("csv_sha256") != hashlib.sha256(csv_bytes).hexdigest()
+    ):
+        raise ValidationError("Не подтверждена связь плана с повторным анализом.")
+    rows = sorted(_read_csv_rows(csv_bytes))
     _check_sort_identity(metadata, [source for _, source in rows])
 
 
@@ -442,27 +487,16 @@ def transaction_kind(
     if kind == "undo":
         return kind
     plan_id = data.get("plan_id")
-    if kind == "sort":
-        if isinstance(plan_id, str) and plan_id and any(
-            _previous_undo_id(folder, previous) == plan_id
-            for revision, previous in completed_transactions(folder)
-            if revision.transaction_id != data["transaction_id"]
-        ):
-            return None
-        return kind
-    source = data.get("csv_path")
-    if not isinstance(source, str) or not Path(source).is_absolute():
-        raise TransactionError("Журнал не содержит путь применённого плана.")
     if not isinstance(plan_id, str) or not plan_id:
         return None
-    return _kind_from_history(folder, data, plan_id, verified_metadata)
+    confirmed = _kind_from_history(folder, data, plan_id, verified_metadata)
+    return confirmed if kind is None or kind == confirmed else None
 
 
 def _kind_from_history(
     folder: Path, journal: dict[str, Any], plan_id: str, verified_metadata: dict[str, Any] | None
 ) -> str | None:
     """Сопоставляет удалённый или внешний входной план с прежними обратными парами."""
-    complete = True
     latest = None
     for revision, previous in completed_transactions(folder):
         if revision.transaction_id == journal["transaction_id"]:
@@ -472,9 +506,10 @@ def _kind_from_history(
         undo_id = _previous_undo_id(folder, previous)
         if undo_id == plan_id:
             return "undo"
-        complete = complete and bool(undo_id)
     generation = latest.generation + 1 if latest else 1
-    if not complete or journal.get("generation", generation) != generation:
+    # Перенесённая пара прошлых поколений может отсутствовать. Доказательство сортировки
+    # связывает текущие переносы и снимок с идентификатором предыдущего поколения.
+    if journal.get("generation", generation) != generation:
         return None
     base_id = latest.transaction_id if latest else None
     metadata = verified_metadata or _verified_undo_metadata(folder, journal)
@@ -581,14 +616,27 @@ def _check_undo_binding(
         raise ValidationError("Число обратных переносов не совпадает с журналом.")
     if journal.get("schema_version") == 2 and journal.get("entries_sha256") != snapshot_digest(entries):
         raise ValidationError("Контрольная сумма переносов не совпадает с журналом.")
-    for entry in entries:
-        if (
-            not isinstance(entry, dict)
-            or not isinstance(entry.get("target"), str)
-            or not isinstance(entry.get("source"), str)
-            or reverse.pop(entry["target"], None) != entry["source"]
-        ):
-            raise ValidationError("Восстанавливаемые имена не соответствуют журналу сортировки.")
+    _check_reverse_entries(entries, reverse, metadata.get("snapshot"))
+
+
+def _check_reverse_entries(
+    entries: list[Any], reverse: dict[str, str], snapshot: Any
+) -> None:
+    """Связывает каждое перемещение с содержимым JPEG под итоговым именем."""
+    if not isinstance(snapshot, list):
+        raise ValidationError("Отсутствует снимок обратного плана.")
+    try:
+        files = {item["name"]: item for item in snapshot}
+        for entry in entries:
+            target = entry["target"]
+            if reverse.pop(target) != entry["source"]:
+                raise ValidationError("Восстанавливаемые имена не соответствуют журналу сортировки.")
+            _check_file_fingerprint(entry)
+            frame = files[target]
+            if entry["size"] != frame["size"] or entry["sha256"] != frame["sha256"]:
+                raise ValidationError("Запись журнала не соответствует снимку обратного плана.")
+    except (KeyError, TypeError, TransactionError) as exc:
+        raise ValidationError("Повреждена запись журнала или снимок обратного плана.") from exc
 
 
 def _validated_metadata(
@@ -733,6 +781,8 @@ def _write_undo_plan(
     transaction_id: str,
     folder: Path,
     on_stage: Callable[[Path, Path, int], None] | None = None,
+    on_prepare: Callable[[Path, Path], None] | None = None,
+    on_publish: Callable[[Path, str], None] | None = None,
 ) -> tuple[Path, str]:
     target_for_source = dict(plan)
     rows = [(frame.index, target_for_source[frame.name]) for frame in sequence.frames]
@@ -742,7 +792,9 @@ def _write_undo_plan(
     writer.writerow(("position", "source_filename"))
     writer.writerows(rows)
     csv_text = output.getvalue()
-    atomic_write_text(undo_csv, csv_text, on_stage=on_stage)
+    atomic_write_text(
+        undo_csv, csv_text, on_stage=on_stage, on_prepare=on_prepare, on_publish=on_publish,
+    )
     digest = snapshot_digest(current_snapshot)
     plan_id = _undo_plan_id(transaction_id, digest, rows)
     metadata = {
@@ -759,7 +811,10 @@ def _write_undo_plan(
         "settings": {"kind": "undo"},
         "summary": {"moved_count": sum(source != target for source, target in plan)},
     }
-    atomic_write_json(metadata_path_for(undo_csv), metadata, on_stage=on_stage)
+    atomic_write_json(
+        metadata_path_for(undo_csv), metadata,
+        on_stage=on_stage, on_prepare=on_prepare, on_publish=on_publish,
+    )
     return undo_csv, plan_id
 
 
@@ -781,30 +836,43 @@ def _verify_targets(
     folder: Path,
     plan: list[tuple[str, str]],
     snapshot: list[dict[str, Any]],
+    locks: ExitStack,
 ) -> list[dict[str, int | str]]:
     """Сверяет и изменённые, и сохранённые имена до публикации обратной пары."""
     original = {item["name"]: item for item in snapshot}
     expected = {target: original[source] for source, target in plan}
-    actual = {
-        path.name for path in folder.iterdir() if path.suffix.casefold() in SUPPORTED_EXTENSIONS
-    }
-    if actual != expected.keys():
-        raise TransactionError("Набор итоговых JPEG отличается от плана.")
     verified = []
-    for name in sorted(actual, key=natural_name_key):
+    for name in sorted(expected, key=natural_name_key):
         path = folder / name
-        _verify_journal_file(path, expected[name])
-        stat = path.stat()
+        if os.name == "nt":
+            locks.enter_context(read_lock(path))
+        item = expected[name]
+        _verify_journal_file(path, item)
         verified.append({
             "name": name,
-            "size": stat.st_size,
-            "mtime_ns": stat.st_mtime_ns,
-            "sha256": expected[name]["sha256"],
+            "size": int(item["size"]),
+            "mtime_ns": int(item["mtime_ns"]),
+            "sha256": item["sha256"],
         })
+    _check_target_metadata(folder, verified)
     return verified
 
 
+def _check_target_metadata(folder: Path, snapshot: list[dict[str, int | str]]) -> None:
+    actual = {
+        path.name for path in folder.iterdir() if path.suffix.casefold() in SUPPORTED_EXTENSIONS
+    }
+    if actual != {item["name"] for item in snapshot}:
+        raise TransactionError("Набор итоговых JPEG отличается от плана.")
+    for item in snapshot:
+        path = folder / str(item["name"])
+        stat = path.lstat()
+        if stat.st_size != item["size"] or stat.st_mtime_ns != item["mtime_ns"]:
+            raise TransactionError(f"Изменились метаданные JPEG: {path.name}")
+
+
 def _rollback_transaction(
+    folder: Path,
     journal_path: Path,
     journal: dict[str, Any],
     entries: list[dict[str, Any]],
@@ -818,36 +886,107 @@ def _rollback_transaction(
     _set_status(journal_path, journal, "rollback_sources")
     _restore_sources(entries)
     _verify_restored_sources(entries)
-    folder = journal_path.parent.parent
     _remove_unfinished_undo(folder, journal)
     _check_temporary_files(folder, journal["transaction_id"], set())
     _set_status(journal_path, journal, "rolled_back")
 
 
-def _file_identity(path: Path) -> list[int]:
-    stat = path.stat(follow_symlinks=False)
+def _file_identity(file: Path | int) -> list[int]:
+    stat = os.fstat(file) if isinstance(file, int) else file.lstat()
     return [stat.st_dev, stat.st_ino]
 
 
 def _remove_unfinished_undo(folder: Path, journal: dict[str, Any]) -> None:
-    """После отказа удаляет только созданные этой операцией части обратной пары."""
+    """Удаляет только подтверждённые части пары, включая остатки до регистрации."""
     owned = journal.get("undo_files", {})
-    if not isinstance(owned, dict):
+    stages = journal.get("undo_stages", {})
+    if not isinstance(owned, dict) or not isinstance(stages, dict):
         raise TransactionError("Неверный список файлов обратного плана.")
-    if not owned:
-        return
     stem = f"frame-sort-undo-{journal['transaction_id']}"
     names = (f"{stem}.csv", f"{stem}.meta.json")
+    if not stages.keys() <= set(names):
+        raise TransactionError("Неизвестное назначение обратного плана.")
+    for name in names:
+        temporary = _undo_stage_names(folder, name, stages, owned)
+        for stage in temporary:
+            _remove_undo_part(folder / stage, owned.get(stage))
+        final = folder / name
+        if _part_present(final):
+            # При занятом конечном имени собственный файл остался во временном.
+            _remove_undo_part(final, owned.get(name), allow_foreign=bool(temporary))
+
+
+def _undo_stage_names(
+    folder: Path, name: str, stages: dict[str, Any], owned: dict[str, Any],
+) -> list[str]:
+    """Имя без идентификатора позволяет найти препятствие, но не разрешает удаление."""
+    pattern = re.compile(rf"\.{re.escape(name)}\.[0-9a-f]{{32}}\.tmp", re.IGNORECASE)
+    stage = _registered_undo_stage(name, pattern, stages, owned)
+    # Даже согласованные записи журнала могут указывать на отсутствующий файл.
+    actual = []
     for path in folder.iterdir():
-        name = path.name
-        if name not in owned:
+        if not pattern.fullmatch(path.name):
             continue
-        if name not in names and not (
-            name.startswith(tuple(f".{part}." for part in names)) and name.endswith(".tmp")
-        ):
-            raise TransactionError("Неизвестное имя файла обратного плана.")
-        if not path.is_symlink() and _file_identity(path) == owned[name]:
-            path.unlink()
+        if path.name == stage:
+            actual.append(path.name)
+        elif not _unrelated_undo_stage(path, stage, name, owned.get(name)):
+            raise TransactionError(f"Не подтверждено имя файла обратного плана: {path.name}")
+    return actual
+
+
+def _unrelated_undo_stage(path: Path, stage: str | None, name: str, owner: Any) -> bool:
+    """Чужой файл можно отличить, если свой найден под одним из известных имён."""
+    if stage is None or owner is None or _file_identity(path) == owner:
+        return False
+    candidates = (path.parent / stage, path.parent / name)
+    return any(_part_present(p) and _file_identity(p) == owner for p in candidates)
+
+
+def _registered_undo_stage(
+    name: str, pattern: re.Pattern[str], stages: dict[str, Any], owned: dict[str, Any],
+) -> str | None:
+    """У временного и постоянного имён одной части общий идентификатор."""
+    keys = [key for key in owned if pattern.fullmatch(key)]
+    intended = stages.get(name)
+    if name in stages and (not isinstance(intended, str) or not pattern.fullmatch(intended)):
+        raise TransactionError("Неверное временное имя обратного плана.")
+    if not keys:
+        return None
+    stage = keys[0]
+    if len(keys) != 1 or (intended and intended != stage):
+        raise TransactionError("Регистрация файла обратного плана противоречит журналу.")
+    if name in owned and owned[stage] != owned[name]:
+        raise TransactionError("Идентификаторы файла обратного плана не совпадают.")
+    return stage
+
+
+def _part_present(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _remove_undo_part(path: Path, owner: Any, *, allow_foreign: bool = False) -> None:
+    error = f"Не подтверждена принадлежность файла обратного плана: {path.name}"
+    if not isinstance(owner, list) or len(owner) != 2 or not all(type(v) is int for v in owner):
+        raise TransactionError(error)
+    if os.name == "nt":
+        with windows_file(path, delete=True) as descriptor:
+            if _file_identity(descriptor) != owner:
+                if allow_foreign:
+                    return
+                raise TransactionError(error)
+            mark_for_deletion(descriptor)
+    elif _file_identity(path) == owner:
+        path.unlink()
+    elif allow_foreign:
+        return
+    else:
+        raise TransactionError(error)
+    if _part_present(path):
+        raise TransactionError(f"Не удалось удалить файл обратного плана: {path.name}")
 
 
 def _validate_rollback_phase(phase: str) -> None:
@@ -978,7 +1117,7 @@ def _local_recovery_pair(folder: Path, value: Any) -> tuple[Path, Path] | None:
     if not found:
         return None
     if len(found) != 2 or any(file.is_symlink() or not file.is_file() for file in found.values()):
-        if Path(value).parent != folder:
+        if str(Path(value).parent) != str(folder):
             return None
         raise TransactionError("Для восстановления нужны местные CSV и метаданные без ссылок.")
     return found[names[0]], found[names[1]]
@@ -986,7 +1125,7 @@ def _local_recovery_pair(folder: Path, value: Any) -> tuple[Path, Path] | None:
 
 def _recovery_metadata(folder: Path, journal: dict[str, Any], path: Path) -> dict[str, Any] | None:
     """Для внешнего плана одноимённая местная пара может относиться к другой операции."""
-    if Path(journal["csv_path"]).parent == folder:
+    if str(Path(journal["csv_path"]).parent) == str(folder):
         return _read_json(path)
     try:
         metadata = _read_json(path)
@@ -1103,15 +1242,21 @@ def _journal_entries(folder: Path, journal: dict[str, Any]) -> list[dict[str, An
     return entries
 
 
+def _local_recovery_journal(state_dir: Path, selected: Path) -> Path:
+    """Проверяет сам каталог журнала, поскольку WindowsPath приравнивает разные имена K и K."""
+    path = selected.resolve(strict=True)
+    if not path.parent.samefile(state_dir):
+        raise TransactionError("Журнал восстановления находится вне служебного каталога.")
+    return path
+
+
 def _find_recovery_journal(folder: Path, selected: Path | None) -> Path:
     state_dir = folder / STATE_DIRECTORY_NAME
     if selected is not None:
-        path = selected.resolve(strict=True)
-        if path.parent != state_dir.resolve(strict=True):
-            raise TransactionError("Журнал восстановления находится вне служебного каталога.")
-        return path
+        return _local_recovery_journal(state_dir, selected)
     candidates: list[Path] = []
-    for path in sorted(state_dir.glob("transaction-*.json"), reverse=True):
+    for item in transaction_journals(folder):
+        path = _local_recovery_journal(state_dir, item) if item.is_symlink() else item
         data = _read_json(path)
         if data.get("status") not in ("completed", "rolled_back"):
             candidates.append(path)
@@ -1123,9 +1268,11 @@ def _find_recovery_journal(folder: Path, selected: Path | None) -> Path:
     return candidates[0]
 
 
-def _set_status(path: Path, journal: dict[str, Any], status: str) -> None:
+def _set_status(
+    path: Path, journal: dict[str, Any], status: str, *, before_replace: Callable[[], None] | None = None,
+) -> None:
+    atomic_write_json(path, {**journal, "status": status}, before_replace=before_replace)
     journal["status"] = status
-    atomic_write_json(path, journal)
 
 
 def _resolve_folder(folder: str | Path) -> Path:

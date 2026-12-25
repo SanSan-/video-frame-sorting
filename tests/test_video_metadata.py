@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from frame_sorter import video
-from tests.test_video import _option, _probe_payload, _run_real, _stub_media_tools
+from tests.test_video import _option, _probe_payload, _run_real, _stub_media_tools, _write_jpeg
 
 _CONTAINER_TAGS = {
     "title": "Проверка глав",
@@ -104,7 +104,7 @@ def _metadata_payload(audio_index: int) -> dict[str, Any]:
 def metadata_folder(tmp_path: Path) -> Path:
     folder = tmp_path / "frames"
     folder.mkdir()
-    (folder / "frame.jpg").write_bytes(b"jpeg")
+    _write_jpeg(folder / "frame.jpg")
     (tmp_path / "frames.mp4").write_bytes(b"original")
     return folder
 

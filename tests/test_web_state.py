@@ -181,6 +181,90 @@ def test_refresh_without_home_returns_input_error(
     assert "домашн" in response.json()["detail"]
 
 
+def test_refresh_blocks_if_history_becomes_unreadable(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    apply_rename(folder, analyze_folder(folder).csv_path)
+    analyze_folder(folder)
+    assert web_app.inspect_folder_artifacts(folder)["actions"]["rename"]
+    read_text = Path.read_text
+    reads = 0
+
+    def fail_after_first_read(path, *args, **kwargs):
+        nonlocal reads
+        if path == first.journal_path:
+            reads += 1
+            if reads > 1:
+                raise PermissionError("Ошибка повторного чтения")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_after_first_read)
+    workflow = web_app.inspect_folder_artifacts(folder)
+    assert reads == 2
+    assert not any(workflow["actions"].values())
+    assert any(first.journal_path.name in warning for warning in workflow["warnings"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None, [], "relative.csv", "C:/invalid.txt", "C:/broken?.csv", "C:/NUL.csv",
+        "C:/bad:stream.csv", "C:/" + "a" * 250 + "\U0001f4c4.csv", "C:/file.csv/",
+        "?:/bad.csv", "//server/sh\x00are/plan.csv", "//server//plan.csv",
+    ],
+)
+def test_invalid_source_path_blocks_history(frame_directory: Path, value: object) -> None:
+    from frame_sorter.exceptions import TransactionError
+    from frame_sorter.io_utils import atomic_write_json
+
+    folder = frame_directory
+    sorted_frames = apply_rename(folder, analyze_folder(folder).csv_path)
+    journal = sorted_frames.journal_path
+    data = json.loads(journal.read_text(encoding="utf-8"))
+    data["csv_path"] = value
+    atomic_write_json(journal, data)
+    with pytest.raises(TransactionError, match="csv_path"):
+        analyze_folder(folder)
+    assert not any(web_app.inspect_folder_artifacts(folder)["actions"].values())
+
+
+@pytest.mark.parametrize(
+    "source", [
+        "//server/share/plan.CSV", r"\\?\UNC\server\share\plan.csv",
+        r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\plan.csv",
+        "C:/" + "a" * 249 + "\U0001f4c4.csv", r"\\?\C:\архив\план.csv",
+    ],
+)
+def test_valid_external_path_does_not_require_access(
+    frame_directory: Path, source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from frame_sorter.io_utils import atomic_write_json
+
+    folder = frame_directory
+    earlier = apply_rename(folder, analyze_folder(folder).csv_path)
+    latest = apply_rename(folder, analyze_folder(folder).csv_path)
+    for journal in (earlier.journal_path, latest.journal_path):
+        data = json.loads(journal.read_text(encoding="utf-8"))
+        data["csv_path"] = source
+        atomic_write_json(journal, data)
+
+    def guard(method):
+        def local_only(path, *args, **kwargs):
+            assert path != Path(source)
+            return method(path, *args, **kwargs)
+
+        return local_only
+
+    for name in ("resolve", "open", "stat"):
+        monkeypatch.setattr(Path, name, guard(getattr(Path, name)))
+    actions = web_app.inspect_folder_artifacts(folder)["actions"]
+    assert actions["undo"] and actions["rebuild"]
+    apply_rename(folder, latest.undo_csv_path)
+    assert web_app.inspect_folder_artifacts(folder)["actions"]["analyze"]
+
+
 @pytest.mark.parametrize("field", ["snapshot_sha256", "folder", "undo_csv_path", "csv_path"])
 def test_refresh_handles_invalid_artifact_text(frame_directory: Path, field: str) -> None:
     result = apply_rename(frame_directory, analyze_folder(frame_directory).csv_path)

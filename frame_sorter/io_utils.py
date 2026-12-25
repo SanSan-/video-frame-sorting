@@ -8,9 +8,10 @@ import json
 import ntpath
 import os
 import re
+import stat
 import tempfile
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
@@ -19,6 +20,7 @@ from PIL import Image
 
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.models import FrameEntry, FrameSequence
+from frame_sorter.windows_files import read_lock
 
 FRAME_NAME_RE = re.compile(
     r"^(?P<prefix>.+_)(?P<index>\d+)(?P<extension>\.jpe?g)$",
@@ -150,14 +152,33 @@ def _build_frame_entries(paths: list[Path]) -> tuple[FrameEntry, ...]:
     """Снимает метаданные каждого кадра в проверенном порядке."""
     frames: list[FrameEntry] = []
     for index, path in enumerate(paths):
-        try:
-            stat = path.stat()
-        except OSError as exc:
-            raise ValidationError(f"Не удалось прочитать сведения о {path.name}: {exc}") from exc
-        frames.append(
-            FrameEntry(index=index, path=path, size=stat.st_size, mtime_ns=stat.st_mtime_ns)
-        )
+        frames.append(_frame_entry(index, path))
     return tuple(frames)
+
+
+def _frame_entry(index: int, path: Path) -> FrameEntry:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise ValidationError(f"Не удалось прочитать сведения о {path.name}: {exc}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ValidationError(f"Ожидался обычный JPEG-файл: {path.name}")
+    return FrameEntry(index, path, info.st_size, info.st_mtime_ns, (info.st_dev, info.st_ino))
+
+
+@contextmanager
+def protected_frames(sequence: FrameSequence) -> Iterator[None]:
+    """Сверяет открытые без перехода по ссылкам записи с исходным обходом каталога."""
+    with ExitStack() as locks:
+        for frame in sequence.frames:
+            try:
+                if os.name == "nt":
+                    locks.enter_context(read_lock(frame.path))
+            except OSError as exc:
+                raise ValidationError(f"Не удалось защитить JPEG {frame.name}: {exc}") from exc
+            if _frame_entry(frame.index, frame.path) != frame:
+                raise ValidationError(f"JPEG изменился после проверки каталога: {frame.name}")
+        yield
 
 
 def natural_name_key(name: str) -> tuple[tuple[tuple[int, object, int], ...], str]:
@@ -234,18 +255,20 @@ def frame_snapshot(
 
 def frame_content_hashes(sequence: FrameSequence) -> dict[str, str]:
     """Считает SHA-256 содержимого каждого JPEG для проверки перед записью."""
-    hashes = {}
-    for frame in sequence.frames:
-        try:
-            with frame.path.open("rb") as stream:
-                with Image.open(stream, formats=("JPEG",)) as image:
-                    if image.format != "JPEG":
-                        raise ValidationError(f"Ожидался формат JPEG: {frame.name}")
-                stream.seek(0)
-                hashes[frame.name] = hashlib.file_digest(stream, "sha256").hexdigest()
-        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
-            raise ValidationError(f"Не удалось проверить JPEG {frame.name}: {exc}") from exc
-    return hashes
+    with protected_frames(sequence):
+        return {frame.name: _jpeg_hash(frame) for frame in sequence.frames}
+
+
+def _jpeg_hash(frame: FrameEntry) -> str:
+    try:
+        with frame.path.open("rb") as stream:
+            with Image.open(stream, formats=("JPEG",)) as image:
+                if image.format != "JPEG":
+                    raise ValidationError(f"Ожидался формат JPEG: {frame.name}")
+            stream.seek(0)
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValidationError(f"Не удалось проверить JPEG {frame.name}: {exc}") from exc
 
 
 def snapshot_digest(snapshot: Iterable[dict[str, Any]]) -> str:
@@ -293,13 +316,19 @@ def _write_text(descriptor: int, text: str) -> None:
 
 
 def atomic_write_text(
-    path: Path, text: str, *, on_stage: Callable[[Path, Path, int], None] | None = None
+    path: Path, text: str, *,
+    on_stage: Callable[[Path, Path, int], None] | None = None,
+    on_prepare: Callable[[Path, Path], None] | None = None,
+    on_publish: Callable[[Path, str], None] | None = None,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Атомарно записывает UTF-8 без BOM в каталог назначения."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if on_stage is not None:
         # После регистрации уборкой управляет откат с проверкой идентификатора.
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        if on_prepare is not None:
+            on_prepare(temporary, path)
         with _StagedFile(temporary, path, on_stage) as staged:
             _write_text(staged.fileno(), text)
         if os.name == "nt":
@@ -307,6 +336,8 @@ def atomic_write_text(
         else:
             os.link(temporary, path)
             temporary.unlink()
+        if on_publish is not None:
+            on_publish(path, text)
         return
 
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -316,6 +347,8 @@ def atomic_write_text(
             _write_text(descriptor, text)
         finally:
             os.close(descriptor)
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, path)
     except (Exception, KeyboardInterrupt):
         with suppress(OSError):
@@ -324,10 +357,17 @@ def atomic_write_text(
 
 
 def atomic_write_json(
-    path: Path, data: dict[str, Any], *, on_stage: Callable[[Path, Path, int], None] | None = None
+    path: Path, data: dict[str, Any], *,
+    on_stage: Callable[[Path, Path, int], None] | None = None,
+    on_prepare: Callable[[Path, Path], None] | None = None,
+    on_publish: Callable[[Path, str], None] | None = None,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Атомарно записывает читаемый JSON как UTF-8 без BOM."""
-    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", on_stage=on_stage)
+    atomic_write_text(
+        path, json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        on_stage=on_stage, on_prepare=on_prepare, on_publish=on_publish, before_replace=before_replace,
+    )
 
 
 def metadata_path_for(csv_path: Path) -> Path:
@@ -345,10 +385,22 @@ def read_artifact_json(path: Path) -> Any:
     return data
 
 
+def transaction_journals(folder: Path) -> list[Path]:
+    """Отсутствие хранилища допустимо. Ошибка чтения даже части списка блокирует операции."""
+    state_dir = folder / STATE_DIRECTORY_NAME
+    try:
+        try:
+            state_dir.lstat()
+        except FileNotFoundError:
+            return []
+        return [path for path in state_dir.iterdir() if path.match("transaction-*.json")]
+    except OSError as exc:
+        raise TransactionError(f"Не удалось получить список журналов {state_dir}: {exc}") from exc
+
+
 def completed_transactions(folder: Path) -> Iterator[tuple[TransactionRevision, dict[str, Any]]]:
     """Читает журналы и блокирует работу до восстановления незавершённых транзакций."""
-    state_dir = folder / STATE_DIRECTORY_NAME
-    for journal in state_dir.glob("transaction-*.json"):
+    for journal in transaction_journals(folder):
         try:
             data = read_artifact_json(journal)
         except (OSError, ValueError, RecursionError) as exc:
@@ -366,7 +418,58 @@ def completed_transactions(folder: Path) -> Iterator[tuple[TransactionRevision, 
             )
         if "kind" in data and data["kind"] not in ("sort", "undo"):
             raise TransactionError(f"Журнал {journal.name} содержит неизвестный вид операции.")
-        yield _transaction_revision(journal, data), data
+        revision = _transaction_revision(journal, data)
+        _validate_journal_paths(folder, revision, data)
+        yield revision, data
+
+
+def _validate_journal_paths(
+    folder: Path, revision: TransactionRevision, data: dict[str, Any]
+) -> None:
+    """Проверяет привязку к каталогу и синтаксис путей без доступа к исходному CSV."""
+    journal = revision.journal_path.name
+    if data.get("folder") != str(folder):
+        raise TransactionError(f"Журнал {journal} содержит неверный путь folder.")
+    if not _valid_journal_csv_path(data.get("csv_path")):
+        raise TransactionError(f"Журнал {journal} содержит неверный путь csv_path.")
+    expected = folder / f"frame-sort-undo-{revision.transaction_id}.csv"
+    undo = data.get("undo_csv_path")
+    if undo != str(expected) or not _valid_journal_csv_path(undo):
+        raise TransactionError(f"Журнал {journal} содержит неверный путь undo_csv_path.")
+
+
+def _valid_journal_csv_path(value: object) -> bool:
+    # Предел Windows в 32 767 единиц UTF-16 включает завершающий ноль.
+    if not isinstance(value, str) or len(value.encode("utf-16-le")) // 2 >= 32_767:
+        return False
+    if ntpath.isreserved(value):
+        return False
+    path = Path(value)
+    if not path.is_absolute() or path.suffix.casefold() != ".csv" or not value.endswith(path.name):
+        return False
+    return _valid_csv_drive(path.drive) and all(
+        len(part.encode("utf-16-le")) // 2 <= 255 for part in path.parts[1:]
+    )
+
+
+def _valid_csv_drive(drive: str) -> bool:
+    """isreserved пропускает букву диска и начальные компоненты сетевого пути."""
+    drive = drive.removeprefix("\\\\?\\")
+    if drive.endswith(":"):
+        return re.fullmatch("[A-Za-z]:", drive) is not None
+    if re.search(r'[\x00-\x1f*?"<>|:]', drive):
+        return False
+    if drive[:4].upper() == "UNC\\":
+        address = drive[4:]
+    elif drive.startswith("\\\\"):
+        address = drive[2:]
+    else:
+        volume = r"Volume\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}"
+        return re.fullmatch(volume, drive, re.IGNORECASE | re.ASCII) is not None
+    components = address.split("\\")
+    return len(components) == 2 and all(
+        part.rstrip(" .") and len(part.encode("utf-16-le")) // 2 <= 255 for part in components
+    )
 
 
 def _transaction_revision(journal: Path, data: dict[str, Any]) -> TransactionRevision:
@@ -397,6 +500,7 @@ __all__ = [
     "atomic_write_json",
     "atomic_write_text",
     "completed_transactions",
+    "transaction_journals",
     "expand_user_path",
     "file_sha256",
     "frame_content_hashes",

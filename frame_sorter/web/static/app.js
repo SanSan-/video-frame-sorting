@@ -69,11 +69,8 @@ const state = {
 };
 
 function folderPath() {
-  return folderInput.value.trim();
-}
-
-function pathKey(value) {
-  return String(value || "").trim().toLocaleLowerCase("ru-RU");
+  const value = folderInput.value;
+  return value.trim() ? value : "";
 }
 
 function clampProgress(value) {
@@ -254,15 +251,17 @@ function post(path, payload = {}) {
 
 function applyWorkflowPayload(payload) {
   const workflow = payload?.workflow;
-  if (!workflow || typeof workflow !== "object") {
+  const actions = workflow?.actions;
+  if (!actions || typeof actions !== "object" || Array.isArray(actions)
+      || Object.values(actions).some(value => typeof value !== "boolean")) {
     throw new Error("Сервис не вернул состояние этапов каталога.");
   }
-  const selectedFolder = String(payload.folder || workflow.folder || folderPath()).trim();
+  const selectedFolder = String(payload.folder || workflow.folder || folderPath());
   if (selectedFolder) folderInput.value = selectedFolder;
   state.workflow = workflow;
   const warnings = Array.isArray(workflow.warnings) ? workflow.warnings.join("\n") : "";
   if (workflowWarnings.textContent !== warnings) workflowWarnings.textContent = warnings;
-  state.lastRefreshedFolder = pathKey(selectedFolder);
+  state.lastRefreshedFolder = selectedFolder;
   renderWorkflow();
 }
 
@@ -316,7 +315,7 @@ async function refreshWorkflow(options = {}) {
     setJobProgress(0, "Проверяются результаты предыдущих этапов.");
   }
   const result = await currentResponse(post("/api/refresh", {folder: selectedFolder}));
-  if (!result) return false;
+  if (result === null) return false;
   state.refreshing = false;
   applyWorkflowPayload(result);
   if (!options.preserveStatus) {
@@ -329,16 +328,17 @@ async function refreshWorkflow(options = {}) {
 
 async function runRefresh(options = {}) {
   try {
-    await refreshWorkflow(options);
+    return await refreshWorkflow(options);
   } catch (error) {
     clearWorkflow();
-    if (!state.busy) {
+    if (state.busy) {
+      state.refreshing = false;
+      appendLog(error.message);
+      renderWorkflow();
+    } else {
       showError(error);
-      return;
     }
-    state.refreshing = false;
-    appendLog(error.message);
-    renderWorkflow();
+    return false;
   }
 }
 
@@ -362,7 +362,7 @@ async function pickFolder() {
   folderInput.value = String(result.folder);
   clearWorkflow(true);
   if (result.workflow) applyWorkflowPayload(result);
-  if (!await refreshWorkflow({silent: true})) return;
+  if (!await runRefresh({silent: true})) return;
   setTerminalState("idle");
   setJobProgress(0, "Каталог выбран, артефакты проверены.");
   appendLog("Каталог выбран, состояние этапов обновлено.");
@@ -417,7 +417,7 @@ async function refreshAfterTerminal(job) {
   const jobId = String(job?.job_id || "");
   if (!jobId || state.refreshedTerminalJobId === jobId) return;
   state.refreshedTerminalJobId = jobId;
-  if (await refreshWorkflow({silent: true, preserveStatus: true})) {
+  if (await runRefresh({silent: true, preserveStatus: true})) {
     appendLog("Артефакты каталога повторно проверены после завершения задачи.");
   }
 }
@@ -586,7 +586,7 @@ rebuildButton.addEventListener("click", () => {
 
 folderInput.addEventListener("input", () => {
   const selected = folderPath();
-  if (!selected || pathKey(selected) !== state.lastRefreshedFolder) {
+  if (!selected || selected !== state.lastRefreshedFolder) {
     state.selectionGeneration += 1;
     state.refreshing = false;
     state.pathPickerBusy = false;
@@ -599,7 +599,9 @@ folderInput.addEventListener("input", () => {
 });
 
 folderInput.addEventListener("blur", () => {
-  if (!state.busy && folderPath() && pathKey(folderPath()) !== state.lastRefreshedFolder) runRefresh();
+  if (state.busy || state.pathPickerBusy) return;
+  const selected = folderPath();
+  if (selected && selected !== state.lastRefreshedFolder) runRefresh();
 });
 
 folderInput.addEventListener("keydown", (event) => {

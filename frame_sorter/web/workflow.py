@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -50,17 +49,15 @@ def inspect_folder_artifacts(folder: Path) -> dict[str, Any]:
     """Находит кандидаты кеша, не сканируя и не открывая JPEG."""
     root = _resolve_folder(folder)
     warnings: list[str] = []
-    plan, undo, transaction, blocked, plan_is_newer = _classify_artifacts(
-        root,
-        warnings,
-    )
-    stages, actions = _workflow_presentation(
-        plan,
-        undo,
-        transaction,
-        blocked,
-        plan_is_newer,
-    )
+    try:
+        plan, undo, transaction, plan_is_newer = _classify_artifacts(root, warnings)
+    except TransactionError as exc:
+        warnings.append(str(exc))
+        plan = undo = None
+        stages = _blocked_stages(str(exc))
+        actions = {"analyze": False, "rename": False, "undo": False, "rebuild": False}
+    else:
+        stages, actions = _workflow_presentation(plan, undo, transaction, plan_is_newer)
     return {
         "folder": str(root),
         "stages": stages,
@@ -78,19 +75,16 @@ def _classify_artifacts(
     _ArtifactCandidate | None,
     _TransactionRecord | None,
     bool,
-    bool,
 ]:
     plan = _inspect_pair(root, root / PLAN_CSV_NAME, PLAN_ARTIFACT_LABEL, warnings)
-    transaction, blocked = _transaction_state(root, warnings, plan)
+    transaction = _transaction_state(root, warnings, plan)
     plan_is_newer = (
         plan is not None
         and transaction is not None
         and plan.base_transaction_id == transaction.revision.transaction_id
     )
     undo: _ArtifactCandidate | None = None
-    if blocked:
-        plan = None
-    elif transaction is None and plan is not None and plan.base_transaction_id is not None:
+    if transaction is None and plan is not None and plan.base_transaction_id is not None:
         warnings.append("Не найден журнал переименования, указанный в плане. Нужен новый анализ.")
         plan = None
     elif transaction is not None and not plan_is_newer:
@@ -109,26 +103,23 @@ def _classify_artifacts(
         warnings.append(
             "Обратные CSV прошлых поколений не считаются текущим состоянием."
         )
-    return plan, undo, transaction, blocked, plan_is_newer
+    return plan, undo, transaction, plan_is_newer
 
 
 def _workflow_presentation(
     plan: _ArtifactCandidate | None,
     undo: _ArtifactCandidate | None,
     transaction: _TransactionRecord | None,
-    blocked: bool,
     plan_is_newer: bool,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, bool]]:
     stages = _empty_stages()
     actions = {
-        "analyze": not blocked,
+        "analyze": True,
         "rename": False,
         "undo": False,
         "rebuild": False,
     }
-    if blocked:
-        stages = _blocked_stages()
-    elif (
+    if (
         transaction is not None
         and transaction.kind == "sort"
         and undo is None
@@ -209,7 +200,8 @@ def resolve_cached_plan_for_rename(
     """Возвращает безопасный путь полной пары плана для строгого preview."""
     root = _resolve_folder(folder)
     csv_path = _resolve_artifact_path(root, requested_csv or root / PLAN_CSV_NAME)
-    if csv_path.name != PLAN_CSV_NAME:
+    standard = root / PLAN_CSV_NAME
+    if not _is_regular_file(standard) or str(csv_path) != str(standard.resolve()):
         raise WorkflowArtifactError(
             f"Ожидался кеш таблицы сортировки {PLAN_CSV_NAME}."
         )
@@ -221,11 +213,10 @@ def select_undo_plan(folder: Path) -> tuple[Path, PlanExpectation]:
     """Фиксирует выбранную сортировку до постановки задачи в очередь."""
     root = _resolve_folder(folder)
     warnings: list[str] = []
-    transaction, blocked = _transaction_state(root, warnings)
-    if blocked:
-        raise WorkflowArtifactError(
-            "Обнаружена незавершённая транзакция; сначала требуется восстановление."
-        )
+    try:
+        transaction = _transaction_state(root, warnings)
+    except TransactionError as exc:
+        raise WorkflowArtifactError(str(exc)) from exc
     if transaction is None or transaction.kind != "sort":
         raise WorkflowArtifactError(
             "Нет завершённой сортировки, которую подтверждает обратный CSV."
@@ -273,9 +264,7 @@ def _empty_stages() -> dict[str, dict[str, Any]]:
     }
 
 
-def _blocked_stages(
-    detail: str = "Сначала требуется восстановить незавершённую транзакцию.",
-) -> dict[str, dict[str, Any]]:
+def _blocked_stages(detail: str) -> dict[str, dict[str, Any]]:
     return {
         "analysis": _stage("blocked", cached=False, detail=detail),
         "rename": _stage("blocked", cached=False, detail=detail),
@@ -306,7 +295,7 @@ def _resolve_artifact_path(root: Path, path: Path) -> Path:
     except OSError as exc:
         raise WorkflowArtifactError(f"CSV не найден: {path}") from exc
     if (
-        resolved.parent != root
+        str(resolved.parent) != str(root)
         or resolved.suffix.casefold() != ".csv"
         or resolved.is_symlink()
         or not resolved.is_file()
@@ -359,7 +348,7 @@ def _valid_sort_pair(path: Path, metadata: dict[str, Any], warnings: list[str]) 
             f"План {path.name} создан алгоритмом {version!r}; требуется {ALGORITHM_VERSION}."
         )
         return False
-    if metadata.get("base_transaction_id") and "plan_id" in metadata:
+    if metadata.get("base_transaction_id"):
         try:
             check_sort_candidate(path, metadata)
         except (ValidationError, OSError) as exc:
@@ -373,20 +362,15 @@ def _candidate_from_transaction(
     transaction: _TransactionRecord,
     warnings: list[str],
 ) -> _ArtifactCandidate | None:
-    revision = transaction.revision
-    expected = root / f"frame-sort-undo-{revision.transaction_id}.csv"
-    if transaction.undo_csv_path != expected:
-        warnings.append(
-            f"Журнал {revision.journal_path.name} указывает неожиданный обратный CSV."
-        )
-        return None
-    candidate = _inspect_pair(root, expected, UNDO_ARTIFACT_LABEL, warnings, transaction.journal)
+    candidate = _inspect_pair(
+        root, transaction.undo_csv_path, UNDO_ARTIFACT_LABEL, warnings, transaction.journal
+    )
     if candidate is None:
         return None
     return _ArtifactCandidate(
         candidate.csv_path,
         candidate.metadata_path,
-        revision.journal_path,
+        transaction.revision.journal_path,
     )
 
 
@@ -400,11 +384,7 @@ def _warn_orphan_undo_pairs(
         csv_name = metadata_path.name.removesuffix(".meta.json") + ".csv"
         csv_paths.add(root / csv_name)
     if latest is not None:
-        try:
-            _inspect_linked_pairs(root, latest, csv_paths, warnings)
-        except TransactionError as exc:
-            warnings.append(str(exc))
-            return
+        _inspect_linked_pairs(root, latest, csv_paths, warnings)
     for csv_path in sorted(csv_paths, key=_safe_mtime_ns, reverse=True):
         candidate = _inspect_pair(root, csv_path, UNDO_ARTIFACT_LABEL, warnings)
         if candidate is not None:
@@ -421,19 +401,15 @@ def _inspect_linked_pairs(
     warnings: list[str],
 ) -> None:
     """Отделяет пары завершённых транзакций, не сохраняя все журналы в памяти."""
-    expected = root / f"frame-sort-undo-{latest.revision.transaction_id}.csv"
-    if expected in pending and latest.undo_csv_path == expected:
+    expected = latest.undo_csv_path
+    if expected in pending:
         _candidate_from_transaction(root, latest, warnings)
         pending.remove(expected)
     if not pending:
         return
-    for revision, journal in completed_transactions(root):
-        path = root / f"frame-sort-undo-{revision.transaction_id}.csv"
-        if (
-            path in pending
-            and _same_path(journal.get("folder"), root)
-            and _same_path(journal.get("undo_csv_path"), path)
-        ):
+    for _, journal in completed_transactions(root):
+        path = Path(journal["undo_csv_path"])
+        if path in pending:
             _inspect_pair(root, path, UNDO_ARTIFACT_LABEL, warnings, journal)
             pending.remove(path)
 
@@ -474,65 +450,16 @@ def _transaction_state(
     root: Path,
     warnings: list[str],
     plan: _ArtifactCandidate | None = None,
-) -> tuple[_TransactionRecord | None, bool]:
-    try:
-        latest = max(completed_transactions(root), key=lambda item: item[0].order_key, default=None)
-        if latest is None:
-            return None, False
-        superseded = plan is not None and plan.base_transaction_id == latest[0].transaction_id
-        record = _parse_completed_transaction(root, *latest, warnings, superseded=superseded)
-        return record, record is None
-    except TransactionError as exc:
-        warnings.append(str(exc))
-        return None, True
-
-
-def _parse_completed_transaction(
-    root: Path,
-    revision: TransactionRevision,
-    value: dict[str, Any],
-    warnings: list[str],
-    *,
-    superseded: bool,
 ) -> _TransactionRecord | None:
-    journal_path = revision.journal_path
-    if not _same_path(value.get("folder"), root):
-        warnings.append(
-            f"Журнал {journal_path.name} содержит несогласованные реквизиты транзакции."
-        )
+    latest = max(completed_transactions(root), key=lambda item: item[0].order_key, default=None)
+    if latest is None:
         return None
-    try:
-        source = value.get("csv_path")
-        if (
-            not isinstance(source, str)
-            or "\x00" in source
-            or not Path(source).is_absolute()
-            or Path(source).suffix.lower() != ".csv"
-        ):
-            raise WorkflowArtifactError("ожидался абсолютный путь исходного CSV")
-        undo_csv_path = _record_csv_path(root, value.get("undo_csv_path"))
-    except (OSError, ValueError) as exc:
-        warnings.append(
-            f"Журнал {journal_path.name} содержит небезопасный путь: {exc}"
-        )
-        return None
-    # После повторного анализа доступен только новый план. Историю проверим при выборе отмены.
+    revision, value = latest
+    superseded = plan is not None and plan.base_transaction_id == revision.transaction_id
     kind = None if superseded else transaction_kind(root, value)
     if not superseded and kind is None:
         warnings.append("Не удалось установить вид операции по неполной истории.")
-    return _TransactionRecord(kind, revision, undo_csv_path, value)
-
-
-def _record_csv_path(
-    root: Path,
-    value: Any,
-) -> Path:
-    if not isinstance(value, str) or not value or not Path(value).is_absolute():
-        raise WorkflowArtifactError("ожидался абсолютный путь CSV")
-    path = Path(value).expanduser().resolve(strict=False)
-    if path.parent != root or path.suffix.casefold() != ".csv":
-        raise WorkflowArtifactError("CSV находится вне выбранного каталога")
-    return path
+    return _TransactionRecord(kind, revision, Path(value["undo_csv_path"]), value)
 
 
 def _same_path(value: Any, expected: Path) -> bool:
@@ -542,7 +469,7 @@ def _same_path(value: Any, expected: Path) -> bool:
         resolved = Path(value).expanduser().resolve(strict=False)
     except (OSError, ValueError):
         return False
-    return os.path.normcase(str(resolved)) == os.path.normcase(str(expected))
+    return str(resolved) == str(expected)
 
 
 def _is_regular_file(path: Path) -> bool:

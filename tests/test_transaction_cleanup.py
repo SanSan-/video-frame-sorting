@@ -1,0 +1,436 @@
+"""Отказ при создании обратного плана и повторное восстановление по журналу."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from frame_sorter import io_utils, renamer
+from frame_sorter.exceptions import TransactionError
+from frame_sorter.service import analyze_folder, apply_rename, preview_rename, recover_transaction
+from tests.conftest import content_hashes
+
+
+def _journal(folder: Path) -> Path:
+    path, = (folder / io_utils.STATE_DIRECTORY_NAME).glob("transaction-*.json")
+    return path
+
+
+def _read(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _check_uncertain_owner(folder: Path, path: Path) -> None:
+    before = path.read_bytes()
+    for selected in (None, _journal(folder)):
+        with pytest.raises(TransactionError, match="обратного плана"):
+            recover_transaction(folder, selected)
+        assert path.read_bytes() == before
+        assert _read(_journal(folder))["status"] != "rolled_back"
+        with pytest.raises(TransactionError, match="незавершённая"):
+            analyze_folder(folder)
+
+    path.rename(folder / "сохранено")
+    recover_transaction(folder)
+    assert _read(_journal(folder))["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("part", ["csv", "meta.json"])
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("replace", [False, True])
+def test_changed_undo_part_prevents_completion(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+    part: str, published: bool, replace: bool,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    plan = analyze_folder(folder)
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(os, operation)
+    replacement = folder / "посторонний"
+    changed = {}
+
+    def alter(path):
+        data = path.read_bytes()
+        if replace:
+            # Точные копии планов не дают права удалять чужой файл.
+            replacement.write_bytes(data)
+            replacement.replace(path)
+        else:
+            path.write_bytes(b"!" + data[1:])
+        changed["identity"] = renamer._file_identity(path)
+        changed["bytes"] = path.read_bytes()
+
+    def tamper(source, destination, *args, **kwargs):
+        if not Path(destination).match(f"frame-sort-undo-*.{part}"):
+            return publish(source, destination, *args, **kwargs)
+        if not published:
+            alter(source)
+        publish(source, destination)
+        if published:
+            alter(destination)
+        changed["path"] = destination
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, operation, tamper)
+        with pytest.raises(TransactionError, match="обратного плана"):
+            apply_rename(folder, plan.csv_path)
+
+    assert content_hashes(folder) == original
+    path = changed["path"]
+    if replace:
+        assert _read(_journal(folder))["status"] not in ("rolled_back", "completed")
+        assert renamer._file_identity(path) == changed["identity"]
+        assert path.read_bytes() == changed["bytes"]
+        _check_uncertain_owner(folder, path)
+    else:
+        assert _read(_journal(folder))["status"] == "rolled_back"
+        assert not path.exists()
+    assert not list(folder.glob("frame-sort-undo-*"))
+    assert not list(folder.glob(".frame-sort-undo-*.tmp"))
+    result = apply_rename(folder, plan.csv_path)
+    assert preview_rename(folder, result.undo_csv_path).frame_count == len(original)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Проверка блокировки записи в Windows.")
+def test_both_parts_protected_until_completion(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder)
+    write = renamer.atomic_write_json
+    attempts = []
+
+    def try_to_change(path, data, **kwargs):
+        if data.get("status") == "completed":
+            for part in folder.glob("frame-sort-undo-*"):
+                with pytest.raises(PermissionError):
+                    part.write_bytes(b"unexpected")
+                destination = part.with_suffix(".чужой")
+                with pytest.raises(PermissionError):
+                    part.rename(destination)
+                attempts.append(part)
+        write(path, data, **kwargs)
+
+    monkeypatch.setattr(renamer, "atomic_write_json", try_to_change)
+    result = apply_rename(folder, plan.csv_path)
+    assert set(attempts) == {result.undo_csv_path, io_utils.metadata_path_for(result.undo_csv_path)}
+    assert _read(result.journal_path)["status"] == "completed"
+    assert preview_rename(folder, result.undo_csv_path).frame_count == len(content_hashes(folder))
+
+
+@pytest.mark.parametrize("part", ["csv", "meta.json"])
+@pytest.mark.parametrize("damaged_intent", [False, True])
+def test_process_exits_before_file_registration(
+    frame_directory: Path, part: str, damaged_intent: bool,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    plan = analyze_folder(folder)
+    # Немедленное завершение процесса исключает обработчики исключений и закрытие из finally.
+    program = """
+import os, sys
+from frame_sorter import io_utils
+from frame_sorter.service import apply_rename
+
+create = io_utils._StagedFile._create
+def crash(stream, path):
+    create(stream, path)
+    if path.match(f".frame-sort-undo-*.{sys.argv[3]}.*.tmp"):
+        os._exit(90)
+
+io_utils._StagedFile._create = crash
+apply_rename(sys.argv[1], sys.argv[2])
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", program, folder, plan.csv_path, part],
+        timeout=60, check=False,
+    )
+
+    assert result.returncode == 90
+    stage, = folder.glob(f".frame-sort-undo-*.{part}.*.tmp")
+    record = _read(_journal(folder))
+    assert stage.name not in record.get("undo_files", {})
+    assert stage.name in record["undo_stages"].values()
+    if damaged_intent:
+        name = f"frame-sort-undo-{record['transaction_id']}.{part}"
+        record["undo_stages"][name] = f".{name}.{'0' * 32}.tmp"
+        io_utils.atomic_write_json(_journal(folder), record)
+    _check_uncertain_owner(folder, stage)
+    assert content_hashes(folder) == original
+    assert not list(folder.glob("frame-sort-undo-*"))
+
+
+def _interrupt_registered(folder: Path, patch: pytest.MonkeyPatch) -> Path:
+    plan = analyze_folder(folder)
+    write = io_utils._write_text
+
+    def stop(descriptor, text):
+        if text.startswith("position,source_filename"):
+            raise SystemExit
+        write(descriptor, text)
+
+    with patch.context() as context:
+        context.setattr(io_utils, "_write_text", stop)
+        with pytest.raises(SystemExit):
+            apply_rename(folder, plan.csv_path)
+    temporary, = folder.glob(".frame-sort-undo-*.csv.*.tmp")
+    assert temporary.name in _read(_journal(folder))["undo_files"]
+    return temporary
+
+
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("missing", ["all", "entry", "legacy"])
+def test_lost_ownership_blocks_completion(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, missing: str, published: bool,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    temporary = _interrupt_registered(folder, monkeypatch)
+    journal = _journal(folder)
+    data = _read(journal)
+    if published:
+        final = folder / f"frame-sort-undo-{data['transaction_id']}.csv"
+        temporary = temporary.rename(final)
+    if missing == "entry":
+        del data["undo_files"][temporary.name]
+    else:
+        del data["undo_files"]
+    if missing == "legacy":
+        data.pop("undo_stages", None)
+    io_utils.atomic_write_json(journal, data)
+    _check_uncertain_owner(folder, temporary)
+    assert content_hashes(folder) == original
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_linked_state_directory_cleans_only_frame_folder(
+    frame_directory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    state = tmp_path / "журналы"
+    state.mkdir()
+    try:
+        (folder / io_utils.STATE_DIRECTORY_NAME).symlink_to(state, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows не разрешила создание символьной ссылки.")
+        raise
+    temporary = _interrupt_registered(folder, monkeypatch)
+    foreign = state.parent / temporary.name
+    foreign.write_bytes(b"foreign")
+    journal = _journal(folder)
+    recover_transaction(folder, journal if explicit else None)
+    assert not temporary.exists()
+    assert foreign.read_bytes() == b"foreign"
+    assert content_hashes(folder) == original
+    assert _read(journal)["status"] == "rolled_back"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Удаление по дескриптору Windows.")
+def test_replacement_after_identity_check_is_excluded(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = frame_directory
+    stage = _interrupt_registered(folder, monkeypatch)
+    foreign = folder / "другой.csv"
+    foreign.write_bytes(b"foreign")
+    identity = renamer._file_identity
+    checked = []
+
+    def replace(file):
+        result = identity(file)
+        if result == expected:
+            checked.append(file)
+            with pytest.raises(PermissionError):
+                foreign.replace(stage)
+        return result
+
+    expected = identity(stage)
+    monkeypatch.setattr(renamer, "_file_identity", replace)
+    recover_transaction(folder)
+    assert checked
+    assert not stage.exists()
+    assert foreign.read_bytes() == b"foreign"
+    assert _read(_journal(folder))["status"] == "rolled_back"
+
+
+def test_replacement_before_cleanup_blocks_recovery(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = frame_directory
+    stage = _interrupt_registered(folder, monkeypatch)
+    foreign = folder / "другой.csv"
+    foreign.write_bytes(b"foreign")
+    foreign.replace(stage)
+    _check_uncertain_owner(folder, stage)
+    assert (folder / "сохранено").read_bytes() == b"foreign"
+
+
+def test_legacy_registration_allows_cleanup(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage = _interrupt_registered(frame_directory, monkeypatch)
+    journal = _journal(frame_directory)
+    data = _read(journal)
+    del data["undo_stages"]
+    io_utils.atomic_write_json(journal, data)
+    foreign = stage.with_suffix(".сосед.tmp")
+    foreign.write_bytes(b"other")
+
+    recover_transaction(frame_directory)
+    assert not stage.exists()
+    assert foreign.read_bytes() == b"other"
+    assert _read(journal)["status"] == "rolled_back"
+
+
+def test_intended_name_must_match_registered_stage(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage = _interrupt_registered(frame_directory, monkeypatch)
+    journal = _journal(frame_directory)
+    data = _read(journal)
+    name, = data["undo_stages"]
+    data["undo_stages"][name] = f".{name}.{'0' * 32}.tmp"
+    io_utils.atomic_write_json(journal, data)
+
+    with pytest.raises(TransactionError, match="обратного плана"):
+        recover_transaction(frame_directory)
+    assert stage.exists()
+    assert _read(journal)["status"] != "rolled_back"
+
+
+@pytest.mark.parametrize("lost_identity", [False, True])
+def test_wrong_name_in_both_registrations_cannot_hide_remaining_file(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, lost_identity: bool,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    stage = _interrupt_registered(folder, monkeypatch)
+    journal = _journal(folder)
+    record = _read(journal)
+    name, = record["undo_stages"]
+    wrong = f".{name}.{'0' * 32}.tmp"
+    record["undo_stages"][name] = wrong
+    record["undo_files"][wrong] = record["undo_files"].pop(stage.name)
+    if lost_identity:
+        record["undo_files"][wrong] = record["undo_files"][name] = []
+    io_utils.atomic_write_json(journal, record)
+    other = stage.with_suffix(".сосед.tmp")
+    other.write_bytes(b"foreign")
+
+    _check_uncertain_owner(folder, stage)
+
+    assert other.read_bytes() == b"foreign"
+    assert content_hashes(folder) == original
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_similar_unrelated_stage_does_not_block_identified_owner(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    folder = frame_directory
+    stage = _interrupt_registered(folder, monkeypatch)
+    journal = _journal(folder)
+    name, = _read(journal)["undo_stages"]
+    other = folder / f".{name}.{'0' * 32}.tmp"
+    other.write_bytes(b"foreign")
+    if published:
+        stage = stage.rename(folder / name)
+
+    recover_transaction(folder)
+
+    assert not stage.exists()
+    assert other.read_bytes() == b"foreign"
+    assert _read(journal)["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_contradictory_ownership_prevents_removing_foreign_stage(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    folder = frame_directory
+    stage = _interrupt_registered(folder, monkeypatch)
+    journal = _journal(folder)
+    data = _read(journal)
+    saved = stage.rename(folder / "исходный")
+    if published:
+        name, = data["undo_stages"]
+        stage = folder / name
+    stage.write_bytes(b"foreign")
+    data["undo_files"][stage.name] = renamer._file_identity(stage)
+    io_utils.atomic_write_json(journal, data)
+
+    with pytest.raises(TransactionError, match="обратного плана"):
+        recover_transaction(folder)
+
+    assert stage.read_bytes() == b"foreign"
+    assert saved.is_file()
+    assert _read(journal)["status"] != "rolled_back"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Проверка дескриптора ссылки Windows.")
+def test_stage_link_cannot_redirect_cleanup(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage = _interrupt_registered(frame_directory, monkeypatch)
+    saved = stage.rename(frame_directory / "оригинал")
+    try:
+        stage.symlink_to(saved)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows не разрешила создание символьной ссылки.")
+        raise
+
+    with pytest.raises(TransactionError, match="обратного плана"):
+        recover_transaction(frame_directory)
+    assert saved.is_file()
+    assert stage.is_symlink()
+    assert _read(_journal(frame_directory))["status"] != "rolled_back"
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_failed_completion_before_rollback_keeps_recovery_possible(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool,
+) -> None:
+    from frame_sorter.web.workflow import inspect_folder_artifacts
+
+    folder = frame_directory
+    original = content_hashes(folder)
+    plan = analyze_folder(folder)
+    write = renamer.atomic_write_json
+    obstacles = []
+
+    def interrupt(path: Path, data: dict, **kwargs) -> None:
+        if data.get("status") == "completed" and not obstacles:
+            obstacle = folder / f".frame-sort-{data['transaction_id']}-00123456.tmp"
+            obstacle.write_bytes(b"foreign")
+            obstacles.append(obstacle)
+            raise OSError("Ошибка записи завершения")
+        write(path, data, **kwargs)
+
+    monkeypatch.setattr(renamer, "atomic_write_json", interrupt)
+    with pytest.raises(TransactionError, match="автоматический откат"):
+        apply_rename(folder, plan.csv_path)
+    journal = _journal(folder)
+    assert _read(journal)["status"] == "verifying"
+    assert _read(journal)["rollback_error"]
+    assert not any(inspect_folder_artifacts(folder)["actions"].values())
+    with pytest.raises(TransactionError, match="незавершённая"):
+        analyze_folder(folder)
+    with pytest.raises(TransactionError):
+        recover_transaction(folder, journal if explicit else None)
+    obstacle, = obstacles
+    assert obstacle.read_bytes() == b"foreign"
+    obstacle.rename(folder / "сохранено")
+    recover_transaction(folder, journal if explicit else None)
+    assert _read(journal)["status"] == "rolled_back"
+    assert original == content_hashes(folder)
+    assert not list(folder.glob("frame-sort-undo-*"))
+    preview_rename(folder, plan.csv_path)

@@ -213,13 +213,16 @@ def test_reanalysis_reports_only_unconfirmed_undo_pairs(frame_directory: Path, d
 
     workflow = inspect_folder_artifacts(folder)
 
-    assert workflow["actions"]["rename"]
     warnings = workflow["warnings"]
+    if damage == "journal":
+        assert not any(workflow["actions"].values())
+        assert any(latest.journal_path.name in item and "undo_csv_path" in item for item in warnings)
+        return
+    assert workflow["actions"]["rename"]
     assert all(older.undo_csv_path.name not in item for item in warnings)
     assert any(orphan.name in item and "нет соответствующей" in item for item in warnings)
     assert any(partial.name in item and "Неполная пара" in item for item in warnings)
-    reason = "не подтверждена" if damage == "csv" else "нет соответствующей"
-    assert any(damaged.name in item and reason in item for item in warnings)
+    assert any(damaged.name in item and "не подтверждена" in item for item in warnings)
 
 
 def test_partial_pairs_do_not_unlock_actions(tmp_path: Path) -> None:
@@ -327,19 +330,13 @@ def test_latest_undo_transaction_requires_new_analysis(tmp_path: Path) -> None:
         require_rebuild_cache(folder)
 
 
-def test_new_plan_after_undo_transaction_enables_rename(tmp_path: Path) -> None:
-    folder = _folder(tmp_path)
-    source_undo = _write_pair(folder, "frame-sort-undo-source")
-    reverse_undo = _write_pair(folder, "frame-sort-undo-reverse")
-    journal = _write_completed_journal(folder, reverse_undo, "reverse")
-    value = json.loads(journal.read_text(encoding="utf-8"))
-    value["csv_path"] = str(source_undo)
-    journal.write_text(
-        json.dumps(value, ensure_ascii=False),
-        encoding="utf-8",
-        newline="",
-    )
-    plan = _write_pair(folder, "frame-sort-plan", base_transaction_id="reverse")
+def test_new_plan_after_undo_transaction_enables_rename(frame_directory: Path) -> None:
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    renamed = apply_rename(folder, analyze_folder(folder).csv_path)
+    apply_rename(folder, renamed.undo_csv_path)
+    plan = analyze_folder(folder).csv_path
     os.utime(plan, (1, 1))
     os.utime(plan.with_suffix(".meta.json"), (1, 1))
 
@@ -478,7 +475,7 @@ def _folder(tmp_path: Path) -> Path:
     return folder.resolve()
 
 
-def _write_pair(folder: Path, stem: str, *, base_transaction_id: str | None = None) -> Path:
+def _write_pair(folder: Path, stem: str) -> Path:
     folder.mkdir(exist_ok=True)
     if stem.startswith("frame-sort-undo-"):
         from frame_sorter.models import FrameSequence
@@ -495,7 +492,7 @@ def _write_pair(folder: Path, stem: str, *, base_transaction_id: str | None = No
             {
                 "folder": str(folder),
                 "algorithm_version": ALGORITHM_VERSION,
-                "base_transaction_id": base_transaction_id,
+                "base_transaction_id": None,
             },
             ensure_ascii=False,
         ),
@@ -518,8 +515,15 @@ def _write_completed_journal(
     journal = state_dir / f"transaction-{transaction_id}.json"
     details = {}
     if confirmed:
+        from frame_sorter.analysis import sort_plan_id
+        from frame_sorter.models import AnalysisSettings
+
         metadata = json.loads(undo_csv.with_suffix(".meta.json").read_text(encoding="utf-8"))
-        details = {"kind": "sort", "undo_plan_id": metadata["plan_id"]}
+        details = {
+            "kind": "sort",
+            "plan_id": sort_plan_id(AnalysisSettings(), metadata["snapshot_sha256"], [], None),
+            "undo_plan_id": metadata["plan_id"],
+        }
     journal.write_text(
         json.dumps(
             {
@@ -581,9 +585,10 @@ def test_legacy_history_requires_a_verified_local_undo_pair(
 
     workflow = inspect_folder_artifacts(folder)
     assert workflow["actions"] == {
-        "analyze": True, "rename": False, "undo": False, "rebuild": False,
+        "analyze": damage != "path", "rename": False, "undo": False, "rebuild": False,
     }
-    assert any("неполной истории" in notice for notice in workflow["warnings"])
+    reason = "undo_csv_path" if damage == "path" else "неполной истории"
+    assert any(reason in notice for notice in workflow["warnings"])
     with pytest.raises(WorkflowArtifactError):
         require_undo_cache(folder)
     with pytest.raises(WorkflowArtifactError):

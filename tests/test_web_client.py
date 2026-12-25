@@ -11,7 +11,9 @@ import pytest
     [
         "warnings", "initial", "analyzed", "sorted", "reconnect", "switchJob", "leavePage",
         "lateRefreshError", "returnToFirst", "currentRefreshError", "interrupted",
-        "clearPendingSuccess", "clearPendingError",
+        "distinctFolderSuccess", "distinctFolderError", "distinctSpace", "distinctNoBreak",
+        "clearPendingSuccess", "clearPendingError", "failedPickRefresh", "malformedPickRefresh",
+        "emptyPickRefresh", "invalidActionPickRefresh",
         "staleAfterUndo", "restoreError", "restoreOverlap", "restoreDone",
         "latePickSuccess", "latePickError", "latePickCancel", "latePickCheckSuccess",
         "latePickCheckError", "lateInitialSuccess", "lateInitialError", "lateVideoSuccess", "lateVideoError",

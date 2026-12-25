@@ -39,6 +39,7 @@ class FrameEntry:
     path: Path
     size: int
     mtime_ns: int
+    identity: tuple[int, int]
 
     @property
     def name(self) -> str:

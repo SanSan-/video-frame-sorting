@@ -127,16 +127,20 @@ class ServiceAdapter:
         return service.apply_rename(folder, csv_path, emit_event=emit_event, expected=expected)
 
     @staticmethod
-    def rebuild_video(
+    def rebuild_sorted_video(
         folder: Path,
         original_video: Path | None,
         output_video: Path | None,
         *,
+        undo_csv: Path,
+        expected: PlanExpectation,
         emit_event: Any,
     ) -> Any:
         service = importlib.import_module(SERVICE_MODULE)
-        return service.rebuild_video(
+        return service.rebuild_sorted_video(
             folder,
+            undo_csv=undo_csv,
+            expected=expected,
             original_video=original_video,
             output_video=output_video,
             emit_event=emit_event,
@@ -552,17 +556,12 @@ def _run_rebuild(
             progress=1,
             message="Артефакты переименования проверяются.",
         )
-        preview = service_api.preview_rename(folder, undo_csv, expected=expected)
-        _append_log(
-            job_id,
-            "Подтверждено отсортированных кадров: "
-            f"{_result_dict(preview).get('frame_count', 0)}.",
-        )
-        _update_job(job_id, progress=2, message="Сборка MP4 начата.")
-        result = service_api.rebuild_video(
+        result = service_api.rebuild_sorted_video(
             folder,
             original_video,
             output_video,
+            undo_csv=undo_csv,
+            expected=expected,
             emit_event=lambda event: _apply_event(job_id, event),
         )
         _finish_job(job_id, _result_dict(result), "MP4 создан.")
@@ -1043,8 +1042,8 @@ def _request_path(raw: str) -> Path:
 
 
 def _folder_from(payload: FolderRequest) -> Path:
-    raw = (payload.folder or payload.directory or "").strip()
-    if not raw:
+    raw = payload.folder or payload.directory or ""
+    if not raw.strip():
         raise HTTPException(400, "Выберите каталог с кадрами.")
     try:
         folder = _request_path(raw).resolve(strict=True)
