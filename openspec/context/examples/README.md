@@ -169,3 +169,27 @@
     В [test_renamer.py](../../../tests/test_renamer.py) тест
     `test_recovery_rejects_journal_in_similar_directory` проверяет отказ при явном выборе внешнего журнала.
     Условия задают [WEB-003](../../specs/local-web-workflow/spec.md) и [REN-004](../../specs/rename-transactions/spec.md).
+
+18. **Замена кадра и перенос плана отмены во время анализа.**
+    В [test_analysis.py](../../../tests/test_analysis.py) тест
+    `test_swap_at_end_of_scan_rejected_before_decode` сохраняет размер и время изменения JPEG при замене.
+    В `test_moved_undo_survives_late_plan_publication` обратную пару переносят перед публикацией CSV
+    или метаданных. После отказа анализа по ней можно вернуть прежние имена.
+    Условия задают [ANA-001 и ANA-005](../../specs/frame-analysis/spec.md).
+
+19. **Усечённый кадр и повторный откат.**
+    В [test_renamer.py](../../../tests/test_renamer.py) тест
+    `test_truncated_jpeg_with_consistent_snapshot` проверяет отказ просмотра и применения
+    для обоих видов плана даже при совпадающих хешах.
+    В [test_transaction_cleanup.py](../../../tests/test_transaction_cleanup.py) тест
+    `test_retry_after_partial_undo_cleanup_with_unrelated_stage` снимает блокировку метаданных
+    после удаления CSV и повторяет восстановление при наличии чужого временного файла.
+    Условия задают [REN-002 и REN-004](../../specs/rename-transactions/spec.md).
+
+20. **Проверка звука и длительности до публикации.**
+    В [test_video_validation.py](../../../tests/test_video_validation.py) тест
+    `test_mixed_audio_diagnostics_control_attempts_and_publication` меняет порядок сообщений FFmpeg,
+    а `test_real_audio_substitution_rejected_before_publication` подставляет при сборке другую дорожку AAC.
+    В `test_output_requires_fixed_time_base` длительность 40 мс представлена как 3600 единиц по 1/90 000 с
+    или одна единица в 1/25 с. Публикация допускается только в первом случае.
+    Условия задают [VID-003, VID-005 и VID-007](../../specs/video-rebuild/spec.md).

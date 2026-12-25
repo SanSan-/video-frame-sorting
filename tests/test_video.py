@@ -71,6 +71,17 @@ def _install_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(video.shutil, "which", lambda name: f"C:/tools/{name}.exe")
 
 
+def _packet_data(command: list[str]) -> dict[str, Any]:
+    selector = _option(command, "-select_streams")
+    index = 1 if selector == "a:0" else int(selector)
+    return {
+        "streams": [{"index": index, "channels": 2, "nb_read_packets": "3"}],
+        "packets": [
+            {"stream_index": index, "data_hash": "SHA256:" + value * 64} for value in "abc"
+        ],
+    }
+
+
 def _stub_media_tools(
     monkeypatch: pytest.MonkeyPatch,
     source: dict[str, Any],
@@ -84,7 +95,9 @@ def _stub_media_tools(
         commands.append(command)
         if Path(command[0]).stem.casefold() == "ffprobe":
             payload = output if command[-1].endswith(".building.mp4") else source
-            if "-show_packets" in command:
+            if "-show_data_hash" in command:
+                payload = _packet_data(command)
+            elif "-show_packets" in command:
                 if packet_probe is None:
                     return subprocess.CompletedProcess(command, 1, stdout="", stderr="Ошибка чтения пакетов")
                 payload = packet_probe
@@ -232,6 +245,8 @@ def test_rebuild_uses_natural_order_and_publishes_verified_mp4(
         executable = Path(command[0]).stem.casefold()
         if executable == "ffprobe":
             payload = output_payload if command[-1].endswith(".building.mp4") else source_payload
+            if "-show_data_hash" in command:
+                payload = _packet_data(command)
             return subprocess.CompletedProcess(
                 command,
                 0,
@@ -449,7 +464,9 @@ def test_inconsistent_aac_timestamps_trigger_sample_preserving_normalization(
             Path(command[-1]).write_bytes(b"rebuilt")
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         payload = output_payload if command[-1].endswith(".building.mp4") else source_payload
-        if "-show_packets" in command:
+        if "-show_data_hash" in command:
+            payload = _packet_data(command)
+        elif "-show_packets" in command:
             payload = _aac_packets()
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
 
@@ -471,30 +488,19 @@ def test_inconsistent_aac_timestamps_trigger_sample_preserving_normalization(
     assert result.audio_timestamps_repaired is True
     assert result.source_duration_seconds == (60.0 if unsupported_first else 0.192)
     assert result.output_duration_seconds == 0.192
-    packet_commands = [item for item in commands if "-show_packets" in item]
+    digest_commands = [item for item in commands if "-show_data_hash" in item]
+    assert [_option(item, "-select_streams") for item in digest_commands] == [str(selected_index), "a:0"]
+    packet_commands = [
+        item for item in commands if "-show_packets" in item and "-show_data_hash" not in item
+    ]
     assert len(packet_commands) == 1
     assert _option(packet_commands[0], "-select_streams") == "a:0"
     assert packet_commands[0][-1] == command[-1]
 
 
-@pytest.mark.parametrize(
-    ("actual_duration", "time_base", "label", "expected", "delta", "tolerance"),
-    [
-        ("0.000011", "1/90000", "последнего кадра", "0.04", "0.039989", "0.000006555555555555555555555555555"),
-        ("0.200000", "1/1", "видеоряда", "0.080000", "0.160000", "0.050"),
-    ],
-    ids=["last-frame", "video-timeline"],
-)
-def test_duration_errors_include_actual_expected_delta_and_tolerance(
-    actual_duration: str,
-    time_base: str,
-    label: str,
-    expected: str,
-    delta: str,
-    tolerance: str,
-) -> None:
+def test_duration_errors_include_actual_expected_delta_and_tolerance() -> None:
     probe = video._MediaProbe(
-        video_stream={"index": 0, "time_base": time_base},
+        video_stream={"index": 0, "time_base": "1/90000"},
         video_frames=({}, {}), audio_stream_count=0, audio_stream=None,
         audio_frames=(), reported_duration=video.Decimal("0.080000"),
     )
@@ -504,7 +510,7 @@ def test_duration_errors_include_actual_expected_delta_and_tolerance(
     )
     output_timing = video._FrameTiming(
         normalized_pts=source_timing.normalized_pts,
-        durations=(video.Decimal("0.040000"), video.Decimal(actual_duration)),
+        durations=(video.Decimal("0.040000"), video.Decimal("0.000011")),
     )
     container_duration = video.Decimal("0.080000")
     with pytest.raises(VideoRebuildError) as caught:
@@ -514,13 +520,27 @@ def test_duration_errors_include_actual_expected_delta_and_tolerance(
             output_probe=probe, output_timing=output_timing,
             output_duration=container_duration,
         )
-    actual = actual_duration if label == "последнего кадра" else "0.240000"
     message = str(caught.value)
-    assert label in message
-    assert f"получено {actual} с" in message
-    assert f"ожидалось {expected} с" in message
-    assert f"разница {delta} с" in message
-    assert f"допуск {tolerance} с" in message
+    assert "последнего кадра" in message
+    assert "получено 0.000011 с" in message
+    assert "ожидалось 0.04 с" in message
+    assert "разница 0.039989 с" in message
+    assert "допуск 0.000006555555555555555555555555555 с" in message
+
+
+def test_video_timeline_duration_diagnostic() -> None:
+    # Такую разницу теперь отсекают проверки меток и последнего кадра.
+    actual = video.Decimal("0.240000")
+    expected = video.Decimal("0.080000")
+    tolerance = video.Decimal("0.050")
+    with pytest.raises(VideoRebuildError) as caught:
+        video._verify_duration("видеоряда", actual, expected, tolerance)
+    message = str(caught.value)
+    assert "видеоряда" in message
+    assert "получено 0.240000 с" in message
+    assert "ожидалось 0.080000 с" in message
+    assert "разница 0.160000 с" in message
+    assert "допуск 0.050 с" in message
 
 
 @pytest.mark.parametrize(
@@ -580,6 +600,8 @@ def test_audio_selection_preserves_first_compatible_stream_or_rejects_all(
         commands.append(list(command))
         if Path(command[0]).stem.casefold() == "ffprobe":
             data = output_payload if command[-1].endswith(".building.mp4") else payload
+            if "-show_data_hash" in command:
+                data = _packet_data(command)
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps(data), stderr="")
         path = Path(command[-1])
         temporary_paths.append(path)
@@ -1540,10 +1562,16 @@ def test_copied_audio_compares_seconds_from_container_start(
 
     assert result.audio_copied and not result.audio_timestamps_repaired
     assert result.output_video.read_bytes() == b"rebuilt"
-    assert all("-show_packets" not in command for command in commands)
+    _assert_copy_probes(commands)
 
 
-def test_plain_aac_copy_skips_packet_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _assert_copy_probes(commands: list[list[str]]) -> None:
+    probes = [cmd for cmd in commands if "-show_packets" in cmd]
+    assert [_option(cmd, "-select_streams") for cmd in probes] == ["1", "a:0"]
+    assert all(_option(cmd, "-show_data_hash") == "sha256" for cmd in probes)
+
+
+def test_plain_aac_copy_checks_packet_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     folder = tmp_path / "frames"
     folder.mkdir()
     _write_jpeg(folder / "one.jpg")
@@ -1554,7 +1582,7 @@ def test_plain_aac_copy_skips_packet_probe(tmp_path: Path, monkeypatch: pytest.M
     result = rebuild_video(folder)
 
     assert result.audio_copied and not result.audio_timestamps_repaired
-    assert all("-show_packets" not in command for command in commands)
+    _assert_copy_probes(commands)
     assert _option(next(command for command in commands if "-bsf:v" in command), "-c:a") == "copy"
 
 

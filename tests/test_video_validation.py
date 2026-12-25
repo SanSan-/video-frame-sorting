@@ -225,9 +225,12 @@ def test_concat_rounding_does_not_accumulate_per_frame(
         [f"{n * 1001 / 30000:.6f}" for n in range(7)], duration="0.233567", audio=False,
     )
     data["streams"][0]["time_base"] = "1/30000"
-    for n, frame in enumerate(data["frames"]):
-        frame.update(pts=str(n * 1001), duration=1001)
-    _stub_media_tools(monkeypatch, data, data)
+    output = deepcopy(data)
+    output["streams"][0]["time_base"] = "1/90000"
+    for payload, ticks in ((data, 1001), (output, 3003)):
+        for n, frame in enumerate(payload["frames"]):
+            frame.update(pts=str(n * ticks), duration=ticks)
+    _stub_media_tools(monkeypatch, data, output)
     durations = []
 
     def capture(event: dict[str, Any]) -> None:
@@ -400,7 +403,9 @@ def test_aac_repair_uses_exact_longest_stream_when_durations_missing(
 
     assert result.audio_timestamps_repaired is repair
     assert any("-bsf:a" in command for command in commands) is repair
-    assert any("-show_packets" in command for command in commands) is repair
+    assert any(
+        "-show_packets" in command and "-show_data_hash" not in command for command in commands
+    ) is repair
     assert result.source_duration_seconds == count * 1024 / rate
 
 
@@ -618,6 +623,20 @@ def test_secondary_error_on_header_line_is_not_a_mux_diagnostic(
     [
         ("Failed to open input", "ошибка чтения"),
         ("File ended prematurely", "ошибка чтения"),
+        ("Input file is truncated", "ошибка чтения"),
+        ("Truncated input while reading audio packet", "ошибка чтения"),
+        ("Input file read timed out", "ошибка чтения"),
+        ("EOF while reading input packet", "ошибка чтения"),
+        ("Read timeout", "ошибка чтения"),
+        ("Incomplete input packet", "ошибка чтения"),
+        ("Input stream ended unexpectedly", "ошибка чтения"),
+        ("Input packet too short", "ошибка чтения"),
+        ("Connection reset by peer while reading input", "ошибка чтения"),
+        ("Read 3 packets from input file. Input packet damaged", "ошибка чтения"),
+        ("[in#0] Input stream 0: packet missing", "ошибка чтения"),
+        ("Read 1 packet from input file.", None),
+        ("[in#0] Read 12 packets from input file", None),
+        ("Read １２ packets from input file", "ошибка чтения"),
         ("Input buffer underrun: unexpected end of file", "ошибка чтения"),
         ("Error opening input", "ошибка чтения"),
         ("Unexpected end of stream", "ошибка чтения"),
@@ -658,3 +677,99 @@ def test_mixed_audio_diagnostics_control_attempts_and_publication(
     else:
         _assert_rejected(single_frame, rejection)
         assert attempts == ["0:1"]
+
+
+@pytest.mark.parametrize(
+    ("base", "ticks"),
+    [("1/20", 1), ("1/25", 1), ("1/30", 1), ("1/1000", 40), ("2/180000", 3600)],
+)
+def test_output_requires_fixed_time_base(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch, base: str, ticks: int,
+) -> None:
+    source = _probe_payload(["0"], duration="0.040", audio=False)
+    output = deepcopy(source)
+    duration = str(float(ticks * Fraction(base)))
+    output["streams"][0].update(time_base=base, duration=duration, duration_ts=ticks)
+    output["frames"][0].update(duration=ticks, duration_time=duration)
+    output["format"]["duration"] = duration
+    commands = _stub_media_tools(monkeypatch, source, output)
+    if ticks == 3600:
+        assert video.rebuild_video(single_frame).output_video.is_file()
+        command = next(item for item in commands if "-bsf:v" in item)
+        assert command[command.index("-video_track_timescale") + 1] == "90000"
+    else:
+        _assert_rejected(single_frame, "временную базу")
+
+
+@_REAL_TOOLS
+@pytest.mark.parametrize("stereo", [False, True])
+def test_real_audio_substitution_rejected_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stereo: bool,
+) -> None:
+    folder = _images(tmp_path, 4)
+    other = (
+        "anullsrc=r=16000:cl=stereo:d=0.192" if stereo
+        else r"aevalsrc=if(eq(n\,1000)\,0.05\,0):s=16000:d=0.192"
+    )
+    _run_real([
+        video._resolve_tool("ffmpeg"), "-nostdin", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=s=96x64:r=25:d=0.16",
+        "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=0.192",
+        "-f", "lavfi", "-i", other,
+        "-map", "0:v", "-map", "1:a", "-map", "2:a",
+        "-c:v", "libx264", "-bf", "0", "-c:a", "aac", str(tmp_path / "frames.mp4"),
+    ])
+    run = video._run_command
+
+    def replace_audio(command, **kwargs):
+        if "-bsf:v" in command:
+            command[command.index("1:1")] = "1:2"
+        return run(command, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(video, "_run_command", replace_audio)
+        _assert_rejected(folder, "канал" if stereo else "звуковых пакетов")
+    assert video.rebuild_video(folder).audio_copied
+
+
+@pytest.mark.parametrize("repair", [False, True])
+@pytest.mark.parametrize(
+    "defect", ["reversed", "missing", "invalid", "count", "wrong_stream", "channels", "empty", "index"],
+)
+def test_unconfirmed_audio_packets_stop_publication(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch, repair: bool, defect: str,
+) -> None:
+    source = _aac_with_longer_video(distorted=repair)
+    output = _aac_with_longer_video(distorted=False)
+    _stub_media_tools(monkeypatch, source, output, packet_probe=_aac_packets())
+    run = video.subprocess.run
+
+    def alter(command, **kwargs):
+        result = run(command, **kwargs)
+        if "-show_data_hash" not in command or not command[-1].endswith(".building.mp4"):
+            return result
+        data = json.loads(result.stdout)
+        packets = data["packets"]
+        stream = data["streams"][0]
+        if defect == "reversed":
+            packets.reverse()
+        elif defect == "missing":
+            del packets[1]["data_hash"]
+        elif defect == "invalid":
+            packets[1]["data_hash"] = "SHA256:abc"
+        elif defect == "count":
+            stream["nb_read_packets"] = "4"
+        elif defect == "wrong_stream":
+            packets[1]["stream_index"] = 3
+        elif defect == "channels":
+            del stream["channels"]
+        elif defect == "index":
+            stream["index"] = True
+        else:
+            packets.clear()
+            stream["nb_read_packets"] = "0"
+        result.stdout = json.dumps(data)
+        return result
+
+    monkeypatch.setattr(video.subprocess, "run", alter)
+    _assert_rejected(single_frame, "звуковых")

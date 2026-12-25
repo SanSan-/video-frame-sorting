@@ -67,3 +67,23 @@ def mark_for_deletion(descriptor: int) -> None:
         ctypes.byref(delete_file), ctypes.sizeof(delete_file),
     ):
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+@contextmanager
+def protect_plan_peer(path: Path) -> Iterator[bool]:
+    """Удерживает соседнюю запись или резервирует свободное имя до закрытия."""
+    import _winapi
+
+    try:
+        handle = _open_handle(path)
+        existed = True
+    except FileNotFoundError:
+        delete_access = 0x00010000
+        delete_on_close = 0x04000000
+        create_new = 1
+        handle = _winapi.CreateFile(str(path), delete_access, 0, 0, create_new, delete_on_close, 0)
+        existed = False
+    try:
+        yield existed
+    finally:
+        _winapi.CloseHandle(handle)

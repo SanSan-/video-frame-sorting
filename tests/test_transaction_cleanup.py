@@ -434,3 +434,44 @@ def test_failed_completion_before_rollback_keeps_recovery_possible(
     assert original == content_hashes(folder)
     assert not list(folder.glob("frame-sort-undo-*"))
     preview_rename(folder, plan.csv_path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Блокировка удаления в Windows")
+@pytest.mark.parametrize("explicit", [False, True])
+def test_retry_after_partial_undo_cleanup_with_unrelated_stage(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    plan = analyze_folder(folder)
+    write = io_utils._write_text
+
+    def interrupt(descriptor, text):
+        if '"algorithm_version": "undo-v1"' in text:
+            raise SystemExit
+        write(descriptor, text)
+
+    with monkeypatch.context() as context:
+        context.setattr(io_utils, "_write_text", interrupt)
+        with pytest.raises(SystemExit):
+            apply_rename(folder, plan.csv_path)
+    journal = _journal(folder)
+    csv_path, = folder.glob("frame-sort-undo-*.csv")
+    metadata, = folder.glob(".frame-sort-undo-*.meta.json.*.tmp")
+    other = folder / f".{csv_path.name}.{'0' * 32}.tmp"
+    other.write_bytes(b"foreign")
+    with metadata.open("rb"):
+        with pytest.raises(OSError):
+            recover_transaction(folder)
+        assert _read(journal)["status"] == "rollback_sources"
+        assert not csv_path.exists()
+        assert metadata.exists()
+        assert content_hashes(folder) == original
+        with pytest.raises(TransactionError, match="незавершённая"):
+            analyze_folder(folder)
+    recover_transaction(folder, journal if explicit else None)
+    assert not metadata.exists()
+    assert other.read_bytes() == b"foreign"
+    assert content_hashes(folder) == original
+    assert _read(journal)["status"] == "rolled_back"
+    assert analyze_folder(folder).csv_path == plan.csv_path

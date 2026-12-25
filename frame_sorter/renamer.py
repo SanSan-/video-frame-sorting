@@ -922,24 +922,27 @@ def _undo_stage_names(
     """Имя без идентификатора позволяет найти препятствие, но не разрешает удаление."""
     pattern = re.compile(rf"\.{re.escape(name)}\.[0-9a-f]{{32}}\.tmp", re.IGNORECASE)
     stage = _registered_undo_stage(name, pattern, stages, owned)
-    # Даже согласованные записи журнала могут указывать на отсутствующий файл.
+    # Файл с идентификатором операции нельзя пропускать даже при ошибке в обоих именах.
+    owner = owned.get(name)
     actual = []
     for path in folder.iterdir():
         if not pattern.fullmatch(path.name):
             continue
         if path.name == stage:
             actual.append(path.name)
-        elif not _unrelated_undo_stage(path, stage, name, owned.get(name)):
+        elif stage is None or not _valid_file_identity(owner) or _file_identity(path) == owner:
             raise TransactionError(f"Не подтверждено имя файла обратного плана: {path.name}")
     return actual
 
 
-def _unrelated_undo_stage(path: Path, stage: str | None, name: str, owner: Any) -> bool:
-    """Чужой файл можно отличить, если свой найден под одним из известных имён."""
-    if stage is None or owner is None or _file_identity(path) == owner:
-        return False
-    candidates = (path.parent / stage, path.parent / name)
-    return any(_part_present(p) and _file_identity(p) == owner for p in candidates)
+def _valid_file_identity(owner: Any) -> bool:
+    """Сведения о части сохраняются и после удаления файла на предыдущем шаге отката."""
+    return (
+        isinstance(owner, list)
+        and len(owner) == 2
+        and all(type(value) is int and value >= 0 for value in owner)
+        and owner[1] != 0
+    )
 
 
 def _registered_undo_stage(
@@ -970,7 +973,7 @@ def _part_present(path: Path) -> bool:
 
 def _remove_undo_part(path: Path, owner: Any, *, allow_foreign: bool = False) -> None:
     error = f"Не подтверждена принадлежность файла обратного плана: {path.name}"
-    if not isinstance(owner, list) or len(owner) != 2 or not all(type(v) is int for v in owner):
+    if not _valid_file_identity(owner):
         raise TransactionError(error)
     if os.name == "nt":
         with windows_file(path, delete=True) as descriptor:

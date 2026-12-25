@@ -12,7 +12,7 @@ import stat
 import tempfile
 import uuid
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
 
@@ -62,9 +62,8 @@ def validate_frames_directory(folder: str | Path) -> FrameSequence:
         key=lambda revision: revision.order_key,
         default=None,
     )
-    paths = _collect_frame_paths(root)
-    frames = _build_frame_entries(paths)
-    target_names, naming_mode = _build_target_names(paths)
+    frames = _collect_frame_paths(root)
+    target_names, naming_mode = _build_target_names([frame.path for frame in frames])
     return FrameSequence(
         folder=root,
         frames=frames,
@@ -113,26 +112,23 @@ def output_name_occupied(path: Path) -> bool:
     return True
 
 
-def _collect_frame_paths(root: Path) -> list[Path]:
-    """Собирает проверенные JPEG без рекурсивного обхода."""
-    paths: list[Path] = []
+def _collect_frame_paths(root: Path) -> tuple[FrameEntry, ...]:
+    """Фиксирует идентификатор каждого JPEG при перечислении каталога."""
+    frames: list[FrameEntry] = []
     try:
         with os.scandir(root) as scanner:
-            entries = list(scanner)
+            for entry in scanner:
+                if Path(entry.name).suffix.casefold() in SUPPORTED_EXTENSIONS:
+                    _validate_frame_entry(entry)
+                    frames.append(_frame_entry(0, Path(entry.path)))
     except OSError as exc:
         raise ValidationError(f"Не удалось прочитать каталог {root}: {exc}") from exc
-    for entry in entries:
-        suffix = Path(entry.name).suffix.casefold()
-        if suffix not in SUPPORTED_EXTENSIONS:
-            continue
-        _validate_frame_entry(entry)
-        paths.append(Path(entry.path))
-    if not paths:
+    if not frames:
         raise ValidationError(f"В каталоге нет кадров JPEG: {root}")
-    paths.sort(key=lambda path: natural_name_key(path.name))
-    if len({path.name.casefold() for path in paths}) != len(paths):
+    frames.sort(key=lambda frame: natural_name_key(frame.name))
+    if len({frame.name.casefold() for frame in frames}) != len(frames):
         raise ValidationError("Имена JPEG должны быть уникальны без учёта регистра.")
-    return paths
+    return tuple(replace(frame, index=index) for index, frame in enumerate(frames))
 
 
 def _validate_frame_entry(entry: os.DirEntry[str]) -> None:
@@ -146,14 +142,6 @@ def _validate_frame_entry(entry: os.DirEntry[str]) -> None:
             raise ValidationError(f"Ожидался обычный JPEG-файл: {entry.name}")
     except OSError as exc:
         raise ValidationError(f"Не удалось проверить файл {entry.name}: {exc}") from exc
-
-
-def _build_frame_entries(paths: list[Path]) -> tuple[FrameEntry, ...]:
-    """Снимает метаданные каждого кадра в проверенном порядке."""
-    frames: list[FrameEntry] = []
-    for index, path in enumerate(paths):
-        frames.append(_frame_entry(index, path))
-    return tuple(frames)
 
 
 def _frame_entry(index: int, path: Path) -> FrameEntry:
@@ -265,6 +253,7 @@ def _jpeg_hash(frame: FrameEntry) -> str:
             with Image.open(stream, formats=("JPEG",)) as image:
                 if image.format != "JPEG":
                     raise ValidationError(f"Ожидался формат JPEG: {frame.name}")
+                image.load()
             stream.seek(0)
             return hashlib.file_digest(stream, "sha256").hexdigest()
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
@@ -321,6 +310,7 @@ def atomic_write_text(
     on_prepare: Callable[[Path, Path], None] | None = None,
     on_publish: Callable[[Path, str], None] | None = None,
     before_replace: Callable[[], None] | None = None,
+    publish: Callable[[Path, Path], None] | None = None,
 ) -> None:
     """Атомарно записывает UTF-8 без BOM в каталог назначения."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -349,7 +339,7 @@ def atomic_write_text(
             os.close(descriptor)
         if before_replace is not None:
             before_replace()
-        os.replace(temporary, path)
+        (publish or os.replace)(temporary, path)
     except (Exception, KeyboardInterrupt):
         with suppress(OSError):
             temporary.unlink(missing_ok=True)
@@ -362,11 +352,13 @@ def atomic_write_json(
     on_prepare: Callable[[Path, Path], None] | None = None,
     on_publish: Callable[[Path, str], None] | None = None,
     before_replace: Callable[[], None] | None = None,
+    publish: Callable[[Path, Path], None] | None = None,
 ) -> None:
     """Атомарно записывает читаемый JSON как UTF-8 без BOM."""
     atomic_write_text(
         path, json.dumps(data, ensure_ascii=False, indent=2) + "\n",
         on_stage=on_stage, on_prepare=on_prepare, on_publish=on_publish, before_replace=before_replace,
+        publish=publish,
     )
 
 

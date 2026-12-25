@@ -4,13 +4,15 @@ import csv
 import hashlib
 import json
 import math
+import shutil
 from pathlib import Path
 
 import pytest
 import numpy as np
 from PIL import ExifTags, Image
 
-from frame_sorter import analysis
+from frame_sorter import analysis, io_utils
+from tests.conftest import content_hashes
 from frame_sorter.analysis import _adjacent_costs, _find_disruptive_returns
 from frame_sorter.exceptions import ValidationError
 from frame_sorter.models import AnalysisSettings
@@ -165,8 +167,8 @@ def test_overlapping_publications_reject_mixed_pair(
 ) -> None:
     write = analysis.atomic_write_text
 
-    def publish_another_order(path: Path, text: str) -> None:
-        write(path, text)
+    def publish_another_order(path: Path, text: str, **kwargs) -> None:
+        write(path, text, **kwargs)
         monkeypatch.setattr(analysis, "atomic_write_text", write)
         monkeypatch.setattr(analysis, "_find_disruptive_returns", lambda *a, **kw: [])
         other = analyze_folder(frame_directory)
@@ -509,3 +511,100 @@ def test_analysis_preserves_previous_plan_on_changed_input(
         saved.rename(frame)
     current = analyze_folder(frame_directory)
     assert preview_rename(frame_directory, current.csv_path).plan_id == current.plan_id
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_swap_at_end_of_scan_rejected_before_decode(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, alias: bool,
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder)
+    paths = (plan.csv_path, plan.metadata_path)
+    original = [path.read_bytes() for path in paths]
+    frame = min(folder.glob("*.jpg"))
+    saved = folder.parent / "saved.jpg"
+    collect = io_utils._collect_frame_paths
+
+    def swap(root):
+        entries = collect(root)
+        frame.rename(saved)
+        if alias:
+            frame.symlink_to(saved)
+        else:
+            shutil.copy2(saved, frame)
+        return entries
+
+    with monkeypatch.context() as context:
+        context.setattr(io_utils, "_collect_frame_paths", swap)
+        context.setattr(analysis, "_load_features", lambda *a, **kw: pytest.fail("Начато чтение"))
+        with pytest.raises(ValidationError, match="JPEG"):
+            analyze_folder(folder)
+    assert [path.read_bytes() for path in paths] == original
+    frame.unlink()
+    saved.rename(frame)
+    assert analyze_folder(folder).plan_id == plan.plan_id
+
+
+@pytest.mark.parametrize("part", ["csv", "metadata"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_moved_undo_survives_late_plan_publication(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, part: str, existing: bool,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    plan = analyze_folder(folder)
+    undo = apply_rename(folder, plan.csv_path).undo_csv_path
+    target = plan.csv_path if existing else folder / "restore.csv"
+    metadata = io_utils.metadata_path_for
+    before = (undo.read_bytes(), metadata(undo).read_bytes())
+    write = io_utils._write_text
+
+    def move(descriptor, text):
+        write(descriptor, text)
+        if (part == "csv") == text.startswith("position,") and undo.exists():
+            undo.replace(target)
+            metadata(undo).replace(metadata(target))
+
+    with monkeypatch.context() as context:
+        context.setattr(io_utils, "_write_text", move)
+        with pytest.raises(ValidationError, match="обратн"):
+            analyze_folder(folder, output_csv=target)
+    assert target.read_bytes() == before[0]
+    assert metadata(target).read_bytes() == before[1]
+    assert not list(folder.glob(".*.tmp"))
+    preview_rename(folder, target)
+    apply_rename(folder, target)
+    assert content_hashes(folder) == original
+
+
+@pytest.mark.skipif(io_utils.os.name != "nt", reason="Защита записей Windows")
+@pytest.mark.parametrize("existing", [False, True])
+def test_both_plan_replacements_hold_neighbor_until_commit(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, existing: bool,
+) -> None:
+    folder = frame_directory
+    result = analyze_folder(folder)
+    csv_path = result.csv_path
+    metadata = result.metadata_path
+    if not existing:
+        csv_path.unlink()
+        metadata.unlink()
+    peer = {csv_path: metadata, metadata: csv_path}
+    incoming = folder / "outside"
+    incoming.write_bytes(b"independent")
+    attempts = []
+    rename, replace = io_utils.os.rename, io_utils.os.replace
+
+    def try_move(source, target):
+        if target in peer:
+            with pytest.raises(PermissionError):
+                replace(incoming, peer[target])
+            attempts.append(target)
+        (replace if existing else rename)(source, target)
+
+    with monkeypatch.context() as context:
+        context.setattr(io_utils.os, "replace" if existing else "rename", try_move)
+        analyze_folder(folder)
+    assert attempts == [csv_path, metadata]
+    assert incoming.read_bytes() == b"independent"
+    assert preview_rename(folder, csv_path).plan_id == result.plan_id

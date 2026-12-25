@@ -6,8 +6,11 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
 from collections import defaultdict
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -34,6 +37,7 @@ from frame_sorter.models import (
     DuplicateMatch,
     FrameSequence,
 )
+from frame_sorter.windows_files import protect_plan_peer
 
 ALGORITHM_VERSION = "local-return-v3"
 DEFAULT_PLAN_NAME = "frame-sort-plan.csv"
@@ -454,9 +458,8 @@ def _publish_plan(
     for position, source_index in enumerate(order):
         writer.writerow((position, sequence.frames[source_index].name))
     csv_text = output.getvalue()
-    if _check_plan_destination(sequence.folder, csv_path) != csv_path:
-        raise ValidationError("За время анализа изменился путь результата.")
-    atomic_write_text(csv_path, csv_text)
+    publish = partial(_publish_plan_file, sequence.folder, csv_path)
+    atomic_write_text(csv_path, csv_text, publish=publish)
     metadata: dict[str, Any] = {
         "schema_version": 1,
         "algorithm_version": ALGORITHM_VERSION,
@@ -491,7 +494,30 @@ def _publish_plan(
             for match in matches
         ],
     }
-    atomic_write_json(metadata_path, metadata)
+    atomic_write_json(metadata_path, metadata, publish=publish)
+
+
+def _publish_plan_file(folder: Path, csv_path: Path, temporary: Path, target: Path) -> None:
+    """Проверяет назначение после записи и удерживает соседнее имя до публикации."""
+    peer = metadata_path_for(csv_path) if target == csv_path else csv_path
+    _require_plan_destination(folder, csv_path)
+    try:
+        with protect_plan_peer(peer) if os.name == "nt" else nullcontext(True) as existed:
+            if existed:
+                _require_plan_destination(folder, csv_path)
+            elif peer == csv_path:
+                raise ValidationError("Перед записью метаданных исчез CSV.")
+            if os.name == "nt" and not target.exists():
+                os.rename(temporary, target)
+            else:
+                os.replace(temporary, target)
+    except OSError as exc:
+        raise ValidationError(f"Не удалось опубликовать план {target}: {exc}") from exc
+
+
+def _require_plan_destination(folder: Path, csv_path: Path) -> None:
+    if _check_plan_destination(folder, csv_path) != csv_path:
+        raise ValidationError("За время анализа изменился путь результата.")
 
 
 def _resolve_output_path(

@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
+from PIL import Image, ImageFile
 
 from frame_sorter import io_utils, renamer
 from frame_sorter.exceptions import TransactionError, ValidationError
@@ -1326,3 +1327,28 @@ def test_occupied_undo_stage_is_never_registered(tmp_path: Path) -> None:
     with pytest.raises(FileExistsError):
         io_utils._StagedFile(path, tmp_path / "undo.csv", lambda *_: pytest.fail("Чужой файл"))
     assert path.read_bytes() == b"foreign"
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+@pytest.mark.parametrize("undo", [False, True])
+def test_truncated_jpeg_with_consistent_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation, undo: bool,
+) -> None:
+    frame = tmp_path / "image.jpg"
+    Image.new("RGB", (64, 64), "orange").save(frame)
+    frame.write_bytes(frame.read_bytes()[:-16])
+    # Получаем согласованный план и журнал, как у клиента с терпимым декодером.
+    with monkeypatch.context() as context:
+        context.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", True)
+        plan = analyze_folder(tmp_path).csv_path
+        if undo:
+            plan = apply_rename(tmp_path, plan).undo_csv_path
+        preview_rename(tmp_path, plan)
+
+    def files():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = files()
+    with pytest.raises(ValidationError, match="JPEG"):
+        operation(tmp_path, plan)
+    assert files() == before

@@ -37,9 +37,10 @@ from frame_sorter.windows_files import mark_for_deletion, read_lock, windows_fil
 
 FFPROBE_TIMEOUT_SECONDS = 10 * 60
 FFMPEG_TIMEOUT_SECONDS = 4 * 60 * 60
-_VIDEO_TIME_BASE = "1:90000"
 _VIDEO_TIME_BASE_DENOMINATOR = 90_000
-_MANIFEST_FRAME_RATE = "90000"
+_VIDEO_TICK = Fraction(1, _VIDEO_TIME_BASE_DENOMINATOR)
+_VIDEO_TIME_BASE = f"1:{_VIDEO_TIME_BASE_DENOMINATOR}"
+_MANIFEST_FRAME_RATE = str(_VIDEO_TIME_BASE_DENOMINATOR)
 _TIMESTAMP_TOLERANCE = Decimal("0.001")
 _STDERR_TAIL_LIMIT = 8 * 1024
 _SOURCE_ROLE = "исходного"
@@ -304,6 +305,8 @@ def _rebuild_from_source(
                 _verify_repaired_aac(
                     temporary.path, ffprobe, audio_timestamp_repair, len(source_probe.audio_frames),
                 )
+            if audio_stream_index is not None:
+                _verify_audio_data(ffprobe, source, audio_stream_index, temporary.path)
         temporary = None
     except FrameSorterError as exc:
         failure = exc
@@ -606,20 +609,25 @@ def _select_audio_stream(
 
 _READ_ERROR = re.compile(
     r"input/output error|i/o error|partial file|moov atom not found|"
-    r"corrupt packet|packet corrupt|invalid packet|truncated packet|"
+    r"corrupt packet|packet corrupt|invalid packet|"
     r"permission denied|no such file or directory|input buffer underrun|"
-    r"ended prematurely|unexpected EOF|premature EOF|unexpected end of|premature end of|"
-    r"end of file|short read",
+    r"ended prematurely|unexpected end of|premature end of|end of file|short read|"
+    r"\bEOF\b|read timeout|read timed out|incomplete input",
     re.IGNORECASE | re.ASCII,
 )
 _INPUT_OPERATION = re.compile(
-    r"\b(?:read|reading|demux|demuxer|demuxing|decoding|input|"
+    r"(?<![\\/])\b(?:read|reading|demux|demuxer|demuxing|decoding|input|packet|packets|"
     r"av_read_frame|avio_read|avformat_open_input|"
     r"seek|seeking|retrieving a packet)\b",
     re.IGNORECASE | re.ASCII,
 )
+_READ_SUMMARY = re.compile(
+    r"(?:\[[^]\r\n]+\] )?read \d+ packets? from input file\.?",
+    re.IGNORECASE | re.ASCII,
+)
 _FAILURE_WORD = re.compile(
-    r"\b(?:error|errors|fail|failed|failure|cannot|can't|could not|unable|invalid|corrupt|corrupted)\b",
+    r"\b(?:error|errors|fail|failed|failure|cannot|can't|could not|unable|invalid|corrupt|corrupted|"
+    r"truncated|truncation|incomplete|timeout|timed out|aborted|inaccessible|unreadable)\b",
     re.IGNORECASE | re.ASCII,
 )
 _UNSUPPORTED_FORMAT = re.compile(
@@ -650,14 +658,15 @@ def _failure_reason(stderr: str) -> _FailureReason:
     if _READ_ERROR.search(stderr):
         return _FailureReason.READ_ERROR
     independent_error = False
-    # FFmpeg помещает признак отказа как до, так и после названия операции.
-    # Слова из разных сообщений не доказывают сбой чтения.
+    # При уровне error сообщение о чтении нельзя списывать на несовместимость
+    # кодека. Нейтральная статистика должна занимать всю строку.
     for line in re.finditer(r"[^\r\n]+", stderr):
-        if not _independent_failure(stderr, *line.span()):
-            continue
         if _INPUT_OPERATION.search(stderr, *line.span()):
+            if _READ_SUMMARY.fullmatch(line.group().strip()):
+                continue
             return _FailureReason.READ_ERROR
-        independent_error = True
+        if _independent_failure(stderr, *line.span()):
+            independent_error = True
     if not independent_error and _UNSUPPORTED_FORMAT.search(stderr):
         return _FailureReason.UNSUPPORTED_FORMAT
     return _FailureReason.OTHER
@@ -1014,6 +1023,8 @@ def _run_ffmpeg(
         "passthrough",
         "-enc_time_base:v",
         _VIDEO_TIME_BASE,
+        "-video_track_timescale",
+        str(_VIDEO_TIME_BASE_DENOMINATOR),
         "-bsf:v",
         _last_video_packet_duration_filter(len(timing.normalized_pts), timing.last_duration_ticks),
     ]
@@ -1217,6 +1228,50 @@ def _verify_duration[T: (Decimal, Fraction)](label: str, actual: T, expected: T,
         )
 
 
+def _audio_packet_data(ffprobe: str, path: Path, selector: str) -> tuple[int, list[str]]:
+    """Читает контрольные суммы пакетов выбранной дорожки без меток времени."""
+    payload = _probe_json([
+        ffprobe, "-v", "error", "-print_format", "json", "-select_streams", selector,
+        "-count_packets", "-show_packets", "-show_data_hash", "sha256",
+        "-show_entries", "stream=index,channels,nb_read_packets:packet=stream_index,data_hash",
+        os.fspath(path),
+    ])
+    streams = payload.get("streams")
+    if not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict):
+        raise VideoRebuildError("Не подтверждена дорожка звуковых пакетов.")
+    stream = streams[0]
+    channels = _positive_audio_integer(stream.get("channels"))
+    if channels is None:
+        raise VideoRebuildError("Не подтверждено число звуковых каналов.")
+    index = stream.get("index")
+    if type(index) is not int or index < 0 or (selector != "a:0" and str(index) != selector):
+        raise VideoRebuildError("Изменился индекс дорожки звуковых пакетов.")
+    count = _positive_audio_integer(stream.get("nb_read_packets"))
+    packets = payload.get("packets")
+    if not isinstance(packets, list) or count != len(packets):
+        raise VideoRebuildError("Не подтверждено число звуковых пакетов.")
+    return channels, [_packet_digest(packet, index) for packet in packets]
+
+
+def _packet_digest(packet: Any, stream_index: int) -> str:
+    index = packet.get("stream_index") if isinstance(packet, dict) else None
+    if type(index) is not int or index != stream_index:
+        raise VideoRebuildError("Не подтверждена принадлежность звуковых пакетов.")
+    digest = packet.get("data_hash")
+    if not isinstance(digest, str) or not re.fullmatch(r"SHA256:[0-9a-fA-F]{64}", digest):
+        raise VideoRebuildError("Не подтверждены контрольные суммы звуковых пакетов.")
+    return digest.casefold()
+
+
+def _verify_audio_data(ffprobe: str, source: Path, index: int, output: Path) -> None:
+    channels, packets = _audio_packet_data(ffprobe, source, str(index))
+    output_channels, output_packets = _audio_packet_data(ffprobe, output, "a:0")
+    if output_channels != channels:
+        raise VideoRebuildError("Изменилось число каналов выбранного аудиопотока.")
+    if output_packets != packets:
+        raise VideoRebuildError("Изменилось содержимое или порядок звуковых пакетов.")
+
+
 def _verify_audio_preserved(
     source: _MediaProbe, output: _MediaProbe, timestamps_repaired: bool,
 ) -> None:
@@ -1381,12 +1436,12 @@ def _verify_last_frame_duration(
     output_timing: _FrameTiming,
 ) -> None:
     output_time_base = _positive_time_base(output_probe.video_stream.get("time_base"))
-    if output_time_base is None:
+    if output_time_base != _VIDEO_TICK:
         raise VideoRebuildError(
             "Проверка итогового видео не пройдена: ffprobe не вернул корректную "
-            "временную базу видеопотока."
+            f"временную базу видеопотока {_VIDEO_TICK}."
         )
-    last_frame_duration_tolerance = output_time_base / 2 + Fraction(1, 1_000_000)
+    last_frame_duration_tolerance = _VIDEO_TICK / 2 + Fraction(1, 1_000_000)
     _verify_duration(
         "последнего кадра", Fraction(output_timing.durations[-1]),
         Fraction(source_timing.last_duration_ticks, _VIDEO_TIME_BASE_DENOMINATOR),
