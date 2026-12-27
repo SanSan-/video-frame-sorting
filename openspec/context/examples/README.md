@@ -208,3 +208,38 @@
     В `test_output_requires_fixed_time_base` длительность 40 мс представлена как 3600 единиц по 1/90 000 с
     или одна единица в 1/25 с. Публикация допускается только в первом случае.
     Условия задают [VID-003, VID-005 и VID-007](../../specs/video-rebuild/spec.md).
+
+21. **Изменение входов во время проверки.**
+    В [test_analysis.py](../../../tests/test_analysis.py) тест
+    `test_analysis_preserves_previous_plan_on_changed_input` меняет регистр имени после перечисления JPEG.
+    Обе части прежнего плана сохраняются. В [test_renamer.py](../../../tests/test_renamer.py)
+    `test_plan_still_current_after_hashing` меняет состав каталога, время изменения JPEG, путь в раннем
+    журнале или последнее поколение. Проверяются просмотр и применение сортировки и отмены.
+    Условия задают [ANA-005](../../specs/frame-analysis/spec.md) и [REN-002](../../specs/rename-transactions/spec.md).
+
+22. **Остановка до подтверждения результата.**
+    В [test_transaction_cleanup.py](../../../tests/test_transaction_cleanup.py) тест
+    `test_recover_unconfirmed_commit_after_restart` прерывает дочерний процесс или имитирует отказ записи.
+    После освобождения файлов журнал имеет статус `verifying`. Восстановление возвращает исходные имена
+    и содержимое, сохраняет прежние обратные планы и меняет статус на `rolled_back`.
+    Повторное восстановление отклоняется по [REN-003, REN-004 и REN-006](../../specs/rename-transactions/spec.md).
+
+23. **Расширенный путь и перенаправление запроса готовности.**
+    В [test_web_history_paths.py](../../../tests/test_web_history_paths.py) тест
+    `test_journal_invalid_paths_block_cli_and_api` проверяет путь в первом и последнем журналах
+    через командную строку, прямой веб-запрос и обновление доступных действий.
+    В [test_run_web_script.py](../../../tests/test_run_web_script.py) тест
+    `test_health_check_never_follows_redirect` получает HTTP 302, проверяет единственный запрос
+    и сообщение о занятом порте. Условия задают [WEB-003 и WEB-007](../../specs/local-web-workflow/spec.md).
+
+24. **Кадры и даты создания в MP4.**
+    В [test_video_validation.py](../../../tests/test_video_validation.py) тест
+    `test_direct_rebuild_rechecks_snapshot_before_encoding` проверяет отказ до кодирования и повтор
+    после восстановления каталога. В [test_web_app.py](../../../tests/test_web_app.py) тест
+    `test_web_rebuild_keeps_confirmed_order_after_cli_undo` проверяет порядок по декодированным кадрам.
+    В [test_video_metadata.py](../../../tests/test_video_metadata.py) тест
+    `test_real_track_dates_and_timecode` сверяет через ffprobe даты контейнера, видео и звука
+    за 23, 24 и 25 октября 2021 года. Для отдельного источника с временным кодом проверяется сохранение
+    поля или явный отказ до публикации. [Проверки заголовков](../../../tests/test_mp4_times.py) охватывают
+    границы записи [времени дорожек](../../../frame_sorter/mp4_times.py).
+    Условия задают [VID-001 и VID-005](../../specs/video-rebuild/spec.md).

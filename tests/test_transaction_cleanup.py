@@ -566,3 +566,82 @@ def test_conflict_journal_failure_keeps_stage(
     assert not stage.exists()
     assert foreign.read_bytes() == b"another owner"
     assert _read(_journal(folder))["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("operation", ["sort", "undo", "no_moves"])
+@pytest.mark.parametrize("failure", ["crash", "disk"])
+def test_recover_unconfirmed_commit_after_restart(
+    frame_directory: Path, operation: str, failure: str,
+) -> None:
+    from frame_sorter.web.workflow import inspect_folder_artifacts
+
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    if operation != "sort":
+        first = apply_rename(folder, plan)
+        plan = first.undo_csv_path if operation == "undo" else analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    previous = set(io_utils.transaction_journals(folder))
+    pairs = {p: p.read_bytes() for p in folder.glob("frame-sort-undo-*")}
+    preview = preview_rename(folder, plan)
+    assert bool(preview.rename_count) == (operation != "no_moves")
+    changed = folder / (preview.first_changes[0][1] if preview.first_changes else min(before))
+
+    child = """
+import os, sys
+from pathlib import Path
+from frame_sorter import io_utils, service
+from frame_sorter.exceptions import TransactionError
+
+folder, plan, frame = map(Path, sys.argv[1:4])
+failure = sys.argv[4]
+replace, write = os.replace, io_utils._write_text
+phase = "initial"
+
+def flush(fd, text):
+    global phase
+    if phase == "replaced":
+        raise OSError("Запись недоступна")
+    write(fd, text)
+    if '"status": "completed"' in text:
+        phase = "prepared"
+
+def interrupt(source, target):
+    global phase
+    if phase != "prepared" or not target.name.startswith("transaction-"):
+        return replace(source, target)
+    info = frame.stat()
+    os.utime(frame, ns=(info.st_atime_ns, info.st_mtime_ns + 100_000_000))
+    replace(source, target)
+    if failure == "crash":
+        os._exit(71)
+    phase = "replaced"
+
+io_utils._write_text = flush
+os.replace = interrupt
+try:
+    service.apply_rename(folder, plan)
+except TransactionError:
+    assert phase == "replaced"
+    sys.exit(72)
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", child, folder, plan, changed, failure],
+        timeout=30, capture_output=True,
+    )
+    assert result.returncode == (71 if failure == "crash" else 72), result.stderr
+    journal, = set(io_utils.transaction_journals(folder)) - previous
+    assert _read(journal)["status"] == "verifying"
+    assert not any(inspect_folder_artifacts(folder)["actions"].values())
+    with pytest.raises(TransactionError, match="незавершённая"):
+        analyze_folder(folder)
+    with pytest.raises(TransactionError, match="незавершённая"):
+        apply_rename(folder, plan)
+    assert recover_transaction(folder, journal if failure == "disk" else None) == journal
+    assert _read(journal)["status"] == "rolled_back"
+    with pytest.raises(TransactionError, match="уже завершена"):
+        recover_transaction(folder, journal)
+    assert content_hashes(folder) == before
+    assert {p: p.read_bytes() for p in folder.glob("frame-sort-undo-*")} == pairs
+    assert not list(folder.glob(".frame-sort-*.tmp"))
+    assert analyze_folder(folder).frame_count == len(before)

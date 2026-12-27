@@ -304,12 +304,15 @@ def test_real_ffmpeg_cannot_replace_invalid_first_jpeg_with_last_copy(
     if not protected:
         expected[first] = b"not-a-jpeg"
 
-    def corrupt_after_manifest(event: dict[str, Any]) -> None:
-        if event["phase"] == "rebuilding":
-            first.write_bytes(b"not-a-jpeg")
+    run_ffmpeg = video._run_ffmpeg
 
+    def corrupt_at_encoder_start(*args, **kwargs) -> None:
+        first.write_bytes(b"not-a-jpeg")
+        run_ffmpeg(*args, **kwargs)
+
+    monkeypatch.setattr(video, "_run_ffmpeg", corrupt_at_encoder_start)
     with pytest.raises(video.VideoRebuildError, match="JPEG" if protected else "ffmpeg"):
-        video.rebuild_video(folder, emit_event=corrupt_after_manifest)
+        video.rebuild_video(folder)
 
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == expected
 
@@ -627,6 +630,30 @@ def test_secondary_error_on_header_line_is_not_a_mux_diagnostic(
         ("[in#0] Stream ends prematurely", "ошибка чтения"),
         ("[mov @ 123] Stream unexpectedly ended", "ошибка чтения"),
         ("File ends unexpectedly", "ошибка чтения"),
+        ("Stream terminated prematurely", "ошибка чтения"),
+        ("Unexpected stream termination", "ошибка чтения"),
+        ("Premature file end", "ошибка чтения"),
+        ("Stream cut short", "ошибка чтения"),
+        ("Stream stopped early", "ошибка чтения"),
+        ("Input stream #0:1 (audio): 3 packets read (600 bytes); 3 frames decoded (3072 samples);", None),
+        ("Input stream #0:1 (audio): 3 packets read (600 bytes); 3 frames decoded; 1 error", "ошибка чтения"),
+        ("Input stream #0:1 (audio): 3 packets read (600 bytes); Error reading", "ошибка чтения"),
+        ("3 packets read (3072 bytes), 0 errors", None),
+        ("3 packets read (3072 bytes), 1 error", "ошибка чтения"),
+        ("3 packets read (3072 bytes), 0 errors, incomplete input", "ошибка чтения"),
+        ("3 packets read (3072 bytes), 0 errors, 2 errors", "ошибка чтения"),
+        ("Total: 3 packets (3072 bytes) demuxed", None),
+        ("Input file #0 (<path>):\n3 packets read\n3 frames successfully decoded, 0 decoding errors", None),
+        ("[in#0/mov @ 0x123] 3 packets read; 0 decoding errors", None),
+        ("[error reading input] 3 packets read", "ошибка чтения"),
+        ("[in#0] 3 packets read; 1 decoding error", "ошибка чтения"),
+        ("Unexpected termination of stream", "ошибка чтения"),
+        ("Audio stream was unexpectedly terminated", "ошибка чтения"),
+        ("Premature termination of file", "ошибка чтения"),
+        ("Stream #0:2 stopped unexpectedly", "ошибка чтения"),
+        ("Read 3 packets successfully (3072 bytes)", None),
+        ("[in#0] 1 packet read successfully (1 byte).", None),
+        ("Read 3 packets successfully (3072 bytes)\nStream terminated prematurely", "ошибка чтения"),
         ("Read 3 packets successfully\rFile ended unexpectedly", "ошибка чтения"),
         ("File ended unexpectedly\nRead 3 packets successfully", "ошибка чтения"),
         ("Read 3 packets successfully. Failure reading a chunk", "ошибка чтения"),
@@ -788,3 +815,36 @@ def test_unconfirmed_audio_packets_stop_publication(
 
     monkeypatch.setattr(video.subprocess, "run", alter)
     _assert_rejected(single_frame, "звуковых")
+
+
+@pytest.mark.parametrize("phase", ["probing", "rebuilding"])
+@pytest.mark.parametrize("change", ["new", "time", "case"])
+def test_direct_rebuild_rechecks_snapshot_before_encoding(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch, phase: str, change: str,
+) -> None:
+    payload = _probe_payload(["0"], duration="1", last_duration="1", audio=False)
+    commands = _stub_media_tools(monkeypatch, payload, payload)
+    frame = single_frame / "0.jpg"
+    info = frame.stat()
+    extra = single_frame / "1.jpeg"
+    renamed = single_frame / "0.JPG"
+
+    def change_during_build(event):
+        if event.get("phase") != phase or event.get("processed"):
+            return
+        if change == "new":
+            extra.write_bytes(frame.read_bytes())
+        elif change == "time":
+            os.utime(frame, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        else:
+            frame.rename(renamed)
+
+    with pytest.raises(video.VideoRebuildError, match="JPEG"):
+        video.rebuild_video(single_frame, emit_event=change_during_build)
+    assert not any("-bsf:v" in cmd for cmd in commands)
+    assert {p.name for p in single_frame.parent.iterdir()} == {"frames", "frames.mp4"}
+    extra.unlink(missing_ok=True)
+    if renamed.name in {p.name for p in single_frame.iterdir()}:
+        renamed.rename(frame)
+    os.utime(frame, ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert video.rebuild_video(single_frame).frame_count == 1

@@ -79,7 +79,7 @@ $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Sil
     Select-Object -First 1
 if ($listener) {
     try {
-        $response = Invoke-WebRequest -UseBasicParsing -Uri "$serviceUrl/api/health" -TimeoutSec 2
+        $response = Invoke-WebRequest -UseBasicParsing -Uri "$serviceUrl/api/health" -MaximumRedirection 0 -ErrorAction Stop -TimeoutSec 2
         $health = ConvertFrom-Json -InputObject $response.Content
         if ($response.StatusCode -eq 200 -and
             $health.GetType() -eq [System.Management.Automation.PSCustomObject] -and

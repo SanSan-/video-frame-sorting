@@ -27,9 +27,11 @@ from frame_sorter.io_utils import (
     atomic_write_json,
     atomic_write_text,
     completed_transactions,
+    confirm_sequence,
     expand_user_path,
     file_sha256,
-    frame_content_hashes,
+    protected_frame_hashes,
+    protected_frames,
     frame_snapshot,
     metadata_path_for,
     natural_name_key,
@@ -44,7 +46,7 @@ from frame_sorter.windows_files import (
     mark_for_deletion,
     pending_journal,
     read_lock,
-    restore_pending_journal,
+    publish_verified_journal,
     watch_directory,
     windows_file,
 )
@@ -324,36 +326,34 @@ def _publish_undo_pair(
 def _complete_verified(
     folder: Path, snapshot: list[dict[str, int | str]], path: Path, journal: dict[str, Any],
 ) -> None:
-    """Windows разрешает изменение времени даже при удержании JPEG на чтение."""
-    with watch_directory(folder) as changed:
-        def verify_changes() -> None:
-            if changed():
-                # Windows также сообщает об изменении времени .frame-sort-state.
-                with watch_directory(folder) as repeated:
-                    _check_target_metadata(folder, snapshot)
-                    if repeated():
-                        raise TransactionError("Изменились метаданные JPEG при завершении транзакции.")
-
-        def verify() -> None:
+    """Сохраняет восстанавливаемую фазу до последней проверки под защитой JPEG."""
+    def verify() -> None:
+        # Даже защищённому от записи JPEG Windows разрешает менять время.
+        with watch_directory(folder) as changed:
             _check_target_metadata(folder, snapshot)
-            verify_changes()
+            if changed():
+                raise TransactionError("Изменились метаданные JPEG при завершении транзакции.")
 
-        def commit(temporary: Path, target: Path) -> None:
-            if os.name != "nt":
-                os.replace(temporary, target)
-                return
-            with pending_journal(temporary):
-                os.replace(temporary, target)
-                try:
-                    verify_changes()
-                except (Exception, KeyboardInterrupt):
-                    atomic_write_json(target, journal, publish=restore_pending_journal)
-                    raise
+    def commit(temporary: Path, target: Path) -> None:
+        if os.name != "nt":
+            verify()
+            os.replace(temporary, target)
+            return
 
-        atomic_write_json(
-            path, {**journal, "status": "completed"}, before_replace=verify, publish=commit,
-        )
-        journal["status"] = "completed"
+        def checkpoint(pending: Path, destination: Path) -> None:
+            with pending_journal(pending):
+                os.replace(pending, destination)
+                verify()
+                publish_verified_journal(ready, destination)
+
+        # Остановка до подтверждения оставляет verifying с данными обеих частей
+        # обратного плана. Для возврата этого статуса повторная запись не нужна.
+        with windows_file(temporary, delete=True) as ready:
+            mark_for_deletion(ready)
+            atomic_write_json(target, journal, publish=checkpoint)
+
+    atomic_write_json(path, {**journal, "status": "completed"}, publish=commit)
+    journal["status"] = "completed"
 
 
 def _run_rename_phase(
@@ -442,18 +442,20 @@ def _validated_plan(
         csv_bytes = plan_path.read_bytes()
     except OSError as exc:
         raise ValidationError(f"Не удалось прочитать CSV {plan_path}: {exc}") from exc
-    metadata = _validated_metadata(sequence, plan_path, csv_bytes)
-    target_names = _validated_target_names(metadata, len(sequence.frames))
-    plan = _validated_csv_plan(sequence, csv_bytes, target_names)
-    kind = "undo" if metadata["naming_mode"] == UNDO_NAMING_MODE else "sort"
-    if expected is not None and expected.kind != kind:
-        raise ValidationError("Вид плана не соответствует подтверждённой операции.")
-    if kind == "undo":
-        _check_undo_history(sequence, plan_path, expected, metadata, plan, preview)
-    else:
-        if tuple(target_names) != sequence.target_names:
-            raise ValidationError("Итоговые имена не соответствуют порядку сортировки. Выполните новый анализ.")
-        _check_sort_identity(metadata, [source for source, _ in plan])
+    with protected_frames(sequence):
+        metadata = _validated_metadata(sequence, plan_path, csv_bytes)
+        target_names = _validated_target_names(metadata, len(sequence.frames))
+        plan = _validated_csv_plan(sequence, csv_bytes, target_names)
+        kind = "undo" if metadata["naming_mode"] == UNDO_NAMING_MODE else "sort"
+        if expected is not None and expected.kind != kind:
+            raise ValidationError("Вид плана не соответствует подтверждённой операции.")
+        if kind == "undo":
+            _check_undo_history(sequence, plan_path, expected, metadata, plan, preview)
+        else:
+            if tuple(target_names) != sequence.target_names:
+                raise ValidationError("Итоговые имена не соответствуют порядку сортировки. Выполните новый анализ.")
+            _check_sort_identity(metadata, [source for source, _ in plan])
+        confirm_sequence(sequence)
     return sequence, plan, metadata
 
 
@@ -694,7 +696,7 @@ def _validated_metadata(
         raise ValidationError("CSV был создан для другого каталога.")
     if metadata.get("csv_sha256") != hashlib.sha256(csv_bytes).hexdigest():
         raise ValidationError("CSV изменился после анализа; создайте новый план.")
-    current_snapshot = frame_snapshot(sequence, frame_content_hashes(sequence))
+    current_snapshot = frame_snapshot(sequence, protected_frame_hashes(sequence))
     if metadata.get("snapshot_sha256") != snapshot_digest(current_snapshot):
         raise ValidationError("Каталог кадров изменился после создания CSV.")
     if metadata.get("snapshot") != current_snapshot:

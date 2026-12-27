@@ -175,8 +175,9 @@ def test_original_locked_through_rebuild_and_released_afterwards(
 
 @pytest.mark.parametrize("directory", ["error", "partial file"])
 @pytest.mark.parametrize("read_failure", [False, True])
+@pytest.mark.parametrize("alias", ["exact", "slash", "case", "mixed"])
 def test_audio_selection_distinguishes_file_names_from_diagnostics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str, read_failure: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str, read_failure: bool, alias: str,
 ) -> None:
     path = tmp_path / directory
     path.mkdir()
@@ -187,9 +188,15 @@ def test_audio_selection_distinguishes_file_names_from_diagnostics(
         attempts.append(_option(command, "-map"))
         if len(attempts) > 1:
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        reported = command[-1]
+        if alias in {"case", "mixed"}:
+            reported = reported.swapcase()
+        if alias in {"slash", "mixed"}:
+            reported = Path(reported).as_posix()
+        assert Path(reported).parent.samefile(Path(command[-1]).parent)
         message = (
             "codec not currently supported in container\n"
-            f"Error opening output file {command[-1]}.\n"
+            f"Error opening output file {reported}.\n"
         )
         if read_failure:
             message += f"Failed to open input {command[command.index('-i') + 1]}."

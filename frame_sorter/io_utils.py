@@ -20,7 +20,7 @@ from PIL import Image
 
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.models import FrameEntry, FrameSequence
-from frame_sorter.windows_files import read_lock
+from frame_sorter.windows_files import read_lock, watch_directory
 
 FRAME_NAME_RE = re.compile(
     r"^(?P<prefix>.+_)(?P<index>\d+)(?P<extension>\.jpe?g)$",
@@ -72,6 +72,23 @@ def validate_frames_directory(folder: str | Path) -> FrameSequence:
         base_transaction_id=latest.transaction_id if latest else None,
         transaction_generation=latest.generation if latest else 0,
     )
+
+
+def confirm_sequence(sequence: FrameSequence) -> None:
+    """Повторно сверяет историю, состав и точное написание имён под защитой JPEG."""
+    folder = sequence.folder
+    state = folder / STATE_DIRECTORY_NAME
+    try:
+        with ExitStack() as watches:
+            changed = watches.enter_context(watch_directory(folder))
+            history = watches.enter_context(watch_directory(state)) if state.is_dir() else None
+            current = validate_frames_directory(folder)
+            # В Windows равенство Path не гарантирует совпадения регистра имён.
+            same_names = all(a.name == b.name for a, b in zip(sequence.frames, current.frames))
+            if current != sequence or not same_names or changed() or (history and history()):
+                raise ValidationError("Каталог кадров или история переименований изменились во время проверки.")
+    except OSError as exc:
+        raise ValidationError(f"Не удалось проверить каталог кадров: {exc}") from exc
 
 
 def expand_user_path(value: str | Path) -> Path:
@@ -244,7 +261,12 @@ def frame_snapshot(
 def frame_content_hashes(sequence: FrameSequence) -> dict[str, str]:
     """Считает SHA-256 содержимого каждого JPEG для проверки перед записью."""
     with protected_frames(sequence):
-        return {frame.name: _jpeg_hash(frame) for frame in sequence.frames}
+        return protected_frame_hashes(sequence)
+
+
+def protected_frame_hashes(sequence: FrameSequence) -> dict[str, str]:
+    """Декодирует и хеширует кадры внутри уже открытого protected_frames."""
+    return {frame.name: _jpeg_hash(frame) for frame in sequence.frames}
 
 
 def _jpeg_hash(frame: FrameEntry) -> str:
@@ -436,7 +458,7 @@ def _valid_journal_csv_path(value: object) -> bool:
         return False
     # У расширенного пути Windows разделители и компоненты передаются буквально.
     # Path скрыл бы пустой компонент или точку ещё до проверки.
-    if value.startswith("\\\\?\\") and (
+    if value[:4].replace("/", "\\") == "\\\\?\\" and (
         "/" in value or any(part in {"", ".", ".."} for part in value[4:].split("\\"))
     ):
         return False
@@ -498,6 +520,8 @@ __all__ = [
     "atomic_write_json",
     "atomic_write_text",
     "completed_transactions",
+    "confirm_sequence",
+    "protected_frame_hashes",
     "transaction_journals",
     "expand_user_path",
     "file_sha256",

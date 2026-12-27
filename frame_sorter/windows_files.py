@@ -25,7 +25,7 @@ def watch_directory(folder: Path) -> Iterator[Callable[[], bool]]:
     close.argtypes = (wintypes.HANDLE,)
     close.restype = wintypes.BOOL
     # Даже без рекурсии замена журнала может менять время самого каталога состояния.
-    handle = start(str(folder), False, 0x01 | 0x04 | 0x08 | 0x10)
+    handle = start(str(folder), False, 0x01 | 0x02 | 0x04 | 0x08 | 0x10)
     if handle == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -49,8 +49,8 @@ def pending_journal(path: Path) -> Iterator[None]:
         _winapi.CloseHandle(handle)
 
 
-def restore_pending_journal(temporary: Path, target: Path) -> None:
-    """Атомарно возвращает проверяемый статус, пока отклонённый журнал закрыт для чтения."""
+def publish_verified_journal(descriptor: int, target: Path) -> None:
+    """Атомарно устанавливает готовый журнал вместо защищённой записи проверки."""
     import ctypes
     from ctypes import wintypes
 
@@ -67,8 +67,8 @@ def restore_pending_journal(temporary: Path, target: Path) -> None:
     replace_existing = 1
     posix_semantics = 2
     info = RenameInfo(replace_existing | posix_semantics, None, length, name)
-    with windows_file(temporary, delete=True) as descriptor:
-        _set_file_info(descriptor, 22, info)
+    mark_for_deletion(descriptor, delete=False)
+    _set_file_info(descriptor, 22, info)
 
 
 def _open_handle(path: Path, *, writable: bool = False, delete: bool = False) -> int:
@@ -116,12 +116,12 @@ def windows_file(path: Path, *, writable: bool = False, delete: bool = False) ->
         os.close(descriptor)
 
 
-def mark_for_deletion(descriptor: int) -> None:
+def mark_for_deletion(descriptor: int, *, delete: bool = True) -> None:
     """Задаёт удаление проверенного файла при закрытии того же дескриптора."""
     from ctypes import wintypes
 
     file_disposition_info = 4
-    _set_file_info(descriptor, file_disposition_info, wintypes.BOOLEAN(1))
+    _set_file_info(descriptor, file_disposition_info, wintypes.BOOLEAN(delete))
 
 
 def _set_file_info(descriptor: int, kind: int, info: object) -> None:

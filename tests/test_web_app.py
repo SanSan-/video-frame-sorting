@@ -1298,7 +1298,9 @@ def test_web_rebuild_keeps_confirmed_order_after_cli_undo(
         copies.append(sequence.frames[0].path.parent)
         assert copies[0] != folder and content_hashes(copies[0]) == sorted_hashes
         assert content_hashes(folder) == initial
-        return encode(sequence, *args)
+        result = encode(sequence, *args)
+        assert result.folder == folder and result.original_video == original
+        return result
 
     monkeypatch.setattr(service, "preview_rename", undo_after_preview)
     monkeypatch.setattr(service, "rebuild_sequence", inspect_copy)
@@ -1325,3 +1327,44 @@ def test_web_rebuild_keeps_confirmed_order_after_cli_undo(
     centers = [np.nonzero((p[:, :, 0] > 200) & (p[:, :, 2] < 120))[1].mean() for p in images]
     expected = [10.5 + 3 * i for i in (0, 1, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11)]
     np.testing.assert_allclose(centers, expected, atol=0.5)
+
+
+@pytest.mark.parametrize("entry", ["web", "cli", "script"])
+def test_history_changes_during_sort_check(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    import logging
+
+    import rename_frames
+    from frame_sorter import cli, io_utils
+    from frame_sorter.service import analyze_folder, apply_rename
+
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    apply_rename(folder, first.undo_csv_path)
+    plan = analyze_folder(folder)
+    before = _transaction_files(folder)
+    digest = io_utils._jpeg_hash
+    checks = 0
+
+    def damage_during_apply(frame):
+        nonlocal checks
+        if frame.index == 0:
+            checks += 1
+            if checks == (2 if entry == "web" else 1):
+                _damage_journal_path(first.journal_path, "csv_path")
+        return digest(frame)
+
+    monkeypatch.setattr(io_utils, "_jpeg_hash", damage_during_apply)
+    monkeypatch.setattr(cli, "setup_logging", lambda: logging.getLogger("test_check"))
+    args = ["--folder", str(folder), "--csv", str(plan.csv_path)]
+    if entry == "web":
+        assert _web_action(folder, "rename") == "failed"
+    elif entry == "cli":
+        assert cli.main(["apply", *args]) == 1
+    else:
+        assert rename_frames.main([*args, "--apply"]) == 1
+    assert first.journal_path.read_bytes() != before[first.journal_path]
+    first.journal_path.write_bytes(before[first.journal_path])
+    assert _transaction_files(folder) == before
+    assert web_app.inspect_folder_artifacts(folder)["actions"]["rename"]

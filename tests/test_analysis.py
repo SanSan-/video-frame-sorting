@@ -464,12 +464,14 @@ def test_short_name_becomes_reserved_during_analysis(frame_directory: Path) -> N
     assert not alias.with_suffix(".meta.json").exists()
 
 
-@pytest.mark.parametrize("change", ["link", "replacement", "rewrite", "addition", "transaction"])
+@pytest.mark.parametrize("change", ["link", "replacement", "rewrite", "addition", "transaction", "case"])
 def test_analysis_preserves_previous_plan_on_changed_input(
     frame_directory: Path, tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from frame_sorter.exceptions import TransactionError
 
+    if change == "case":
+        min(frame_directory.glob("*.jpg")).rename(frame_directory / "im0.jpg")
     original = analyze_folder(frame_directory)
     previous = {p: p.read_bytes() for p in (original.csv_path, original.metadata_path)}
     frame = min(frame_directory.glob("*.jpg"))
@@ -493,6 +495,8 @@ def test_analysis_preserves_previous_plan_on_changed_input(
             if change == "transaction":
                 journal.parent.mkdir()
                 journal.write_text('{"status":"prepared"}', encoding="utf-8")
+        elif change == "case":
+            frame.rename(frame.with_name("IM0.jpg"))
         elif change == "rewrite":
             frame.write_bytes(old_bytes + b"changed")
         elif change in {"link", "replacement"}:

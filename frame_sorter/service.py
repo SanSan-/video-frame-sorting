@@ -12,6 +12,7 @@ from frame_sorter.analysis import analyze_frames
 from frame_sorter.exceptions import ValidationError
 from frame_sorter.io_utils import (
     PlanExpectation,
+    confirm_sequence,
     file_sha256,
     protected_frames,
     validate_frames_directory,
@@ -97,20 +98,12 @@ def _capture_frames(
         for frame in sequence.frames:
             with frame.path.open("rb") as source, (directory / frame.name).open("xb") as target:
                 shutil.copyfileobj(source, target)
-        if validate_frames_directory(sequence.folder) != sequence:
-            raise ValidationError("Сортировка изменилась при копировании кадров.")
+        confirm_sequence(sequence)
     copied = validate_frames_directory(directory)
     resources.enter_context(protected_frames(copied))
     if {frame.name: file_sha256(frame.path) for frame in copied.frames} != expected_hashes:
         raise ValidationError("Копия кадров не соответствует подтверждённой сортировке.")
-    return FrameSequence(
-        folder=sequence.folder,
-        frames=copied.frames,
-        target_names=sequence.target_names,
-        naming_mode=sequence.naming_mode,
-        base_transaction_id=sequence.base_transaction_id,
-        transaction_generation=sequence.transaction_generation,
-    )
+    return copied
 
 
 def rebuild_sorted_video(
@@ -138,7 +131,7 @@ def rebuild_sorted_video(
             "progress": 2,
             "message": f"Подтверждено отсортированных кадров: {preview.frame_count}. Сборка MP4 начата.",
         })
-        return rebuild_sequence(captured[0], original_video, output_video, emit_event)
+        return rebuild_sequence(captured[0], original_video, output_video, emit_event, preview.folder)
 
 
 def _coerce_settings(

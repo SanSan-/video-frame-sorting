@@ -342,14 +342,14 @@ def test_csv_replaced_after_digest_uses_verified_bytes(
     plan = analyze_folder(frame_directory)
     count = preview_rename(frame_directory, plan.csv_path).rename_count
     assert count > 0
-    hashes = renamer.frame_content_hashes
+    hashes = renamer.protected_frame_hashes
 
     def replace_csv(sequence):
         rows = "".join(f"{f.index},{f.name}\n" for f in sequence.frames)
         renamer.atomic_write_text(plan.csv_path, "position,source_filename\n" + rows)
         return hashes(sequence)
 
-    monkeypatch.setattr(renamer, "frame_content_hashes", replace_csv)
+    monkeypatch.setattr(renamer, "protected_frame_hashes", replace_csv)
     result = operation(frame_directory, plan.csv_path)
 
     assert (result.rename_count if operation is preview_rename else result.renamed_count) == count
@@ -1397,3 +1397,51 @@ def test_truncated_jpeg_with_consistent_snapshot(
     with pytest.raises(ValidationError, match="JPEG"):
         operation(tmp_path, plan)
     assert files() == before
+
+
+@pytest.mark.parametrize("operation", [preview_rename, apply_rename])
+@pytest.mark.parametrize("undo", [True, False])
+@pytest.mark.parametrize("change", ["addition", "time", "history", "generation"])
+def test_plan_still_current_after_hashing(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, operation, undo: bool, change: str,
+) -> None:
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    last = apply_rename(folder, analyze_folder(folder).csv_path)
+    plan = last.undo_csv_path if undo else analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    extra = folder / "extra.jpeg"
+    journals = set(io_utils.transaction_journals(folder))
+    path = first.journal_path if change == "history" else last.journal_path
+    previous = path.read_bytes()
+    frame = min(folder.glob("*.jpg"))
+    info = frame.stat()
+    digest = io_utils._jpeg_hash
+
+    def change_input(entry):
+        value = digest(entry)
+        if entry.index == 0:
+            if change == "addition":
+                extra.write_bytes(frame.read_bytes())
+            elif change == "time":
+                os.utime(frame, ns=(info.st_atime_ns, info.st_mtime_ns + 100_000_000))
+            else:
+                data = json.loads(previous)
+                if change == "history":
+                    data["csv_path"] = "relative.csv"
+                else:
+                    data["generation"] += 1
+                io_utils.atomic_write_json(path, data)
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(io_utils, "_jpeg_hash", change_input)
+        with pytest.raises((TransactionError, ValidationError)):
+            operation(folder, plan)
+    assert set(io_utils.transaction_journals(folder)) == journals
+    assert content_hashes(folder) == before
+    assert not list(folder.glob(".frame-sort-*.tmp"))
+    extra.unlink(missing_ok=True)
+    path.write_bytes(previous)
+    os.utime(frame, ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert preview_rename(folder, plan).frame_count == len(before)

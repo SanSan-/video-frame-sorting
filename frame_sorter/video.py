@@ -25,6 +25,7 @@ from PIL import Image
 
 from frame_sorter.exceptions import FrameSorterError, ValidationError
 from frame_sorter.io_utils import (
+    confirm_sequence,
     expand_user_path,
     file_sha256,
     protected_frames,
@@ -33,6 +34,7 @@ from frame_sorter.io_utils import (
     validate_frames_directory,
 )
 from frame_sorter.models import FrameSequence
+from frame_sorter.mp4_times import set_track_dates
 from frame_sorter.windows_files import mark_for_deletion, read_lock, windows_file
 
 FFPROBE_TIMEOUT_SECONDS = 10 * 60
@@ -158,10 +160,12 @@ def rebuild_sequence(
     original_video: str | Path | None,
     output_video: str | Path | None,
     emit_event: ProgressCallback | None,
+    original_folder: Path | None = None,
 ) -> VideoRebuildResult:
-    """Использует переданную последовательность, сохраняя пути относительно исходного каталога."""
-    source = _resolve_original_video(sequence.folder, original_video)
-    output = _resolve_output_video(sequence.folder, source, output_video)
+    """Сверяет переданные кадры, сохраняя пути результата относительно каталога пользователя."""
+    folder = original_folder or sequence.folder
+    source = _resolve_original_video(folder, original_video)
+    output = _resolve_output_video(folder, source, output_video)
     with ExitStack() as protection:
         try:
             if os.name == "nt":
@@ -170,11 +174,12 @@ def rebuild_sequence(
                 raise VideoRebuildError(f"Исходный MP4 подменён: {source}")
         except OSError as exc:
             raise VideoRebuildError(f"Не удалось защитить исходный MP4: {source}") from exc
-        return _rebuild_from_source(sequence, source, output, emit_event)
+        return _rebuild_from_source(sequence, source, output, emit_event, folder)
 
 
 def _rebuild_from_source(
     sequence: FrameSequence, source: Path, output: Path, emit_event: ProgressCallback | None,
+    original_folder: Path,
 ) -> VideoRebuildResult:
     ffprobe = _resolve_tool("ffprobe")
     ffmpeg = _resolve_tool("ffmpeg")
@@ -245,9 +250,14 @@ def _rebuild_from_source(
                 total=frame_count,
                 message="FFmpeg пересобирает видео во временный файл.",
             )
-            with manifest.protect(), temporary.protect(writable=True):
+            with (
+                manifest.protect(),
+                temporary.protect(writable=True),
+                _preserve_track_tags(source_probe, temporary),
+            ):
                 if file_sha256(manifest.path) != expected_digest:
                     raise VideoRebuildError("Список кадров FFmpeg изменился после записи.")
+                confirm_sequence(sequence)
                 _run_ffmpeg(
                     ffmpeg,
                     manifest.path,
@@ -324,7 +334,7 @@ def _rebuild_from_source(
         message=f"Видео пересобрано: {output}",
     )
     return VideoRebuildResult(
-        folder=sequence.folder,
+        folder=original_folder,
         original_video=source,
         output_video=output,
         frame_count=frame_count,
@@ -359,6 +369,33 @@ class _TemporaryFile:
             except OSError as exc:
                 raise VideoRebuildError(f"Не удалось защитить временный файл: {self.path}") from exc
             yield current
+
+
+@contextmanager
+def _preserve_track_tags(source: _MediaProbe, temporary: _TemporaryFile) -> Iterator[None]:
+    tags = {
+        b"vide": _media_tags(source.video_stream, "видеопотока"),
+        b"soun": _media_tags(source.audio_stream, "аудиопотока"),
+    }
+    try:
+        yield
+    except _CommandFailedError as exc:
+        if any("timecode" in fields for fields in tags.values()):
+            raise VideoRebuildError(f"Не удалось собрать MP4 с полем timecode. {exc}") from exc
+        raise
+
+    # FFmpeg присваивает дорожкам дату контейнера даже при раздельном копировании тегов.
+    dates = {
+        kind: fields["creation_time"] for kind, fields in tags.items()
+        if "creation_time" in fields and fields["creation_time"] != source.format_tags.get("creation_time")
+    }
+    if dates:
+        try:
+            with temporary.path.open("r+b") as file:
+                temporary.check_owner(file.fileno())
+                set_track_dates(file, dates)
+        except (OSError, ValueError, OverflowError) as exc:
+            raise VideoRebuildError("Не удалось перенести поле creation_time дорожки MP4.") from exc
 
 
 @contextmanager
@@ -489,7 +526,7 @@ def _probe_media(path: Path, ffprobe: str, *, ffmpeg: str | None = None) -> _Med
             "r_frame_rate:frame=media_type,stream_index,pict_type,pts,pts_time,"
             "best_effort_timestamp_time,pkt_duration_time,duration_time,duration,pkt_duration,"
             "nb_samples:format=duration,start_time,format_name"
-            ":format_tags:stream_tags=language,handler_name"
+            ":format_tags:stream_tags=language,handler_name,creation_time,timecode"
             ":chapter=time_base,start,end:chapter_tags=title"
         ),
         "-show_streams",
@@ -607,12 +644,14 @@ def _select_audio_stream(
     )
 
 
+_STREAM_END = r"(?:end(?:s|ed|ing)?|terminat(?:e[sd]?|ing|ion)|stop(?:s|ped|ping)?|clos(?:e[sd]?|ing|ure))"
 _READ_ERROR = re.compile(
     r"input/output error|i/o error|partial file|moov atom not found|"
     r"corrupt packet|packet corrupt|invalid packet|"
     r"permission denied|no such file or directory|input buffer underrun|"
-    r"\bend(?:s|ed|ing)?\s+(?:prematurely|unexpectedly)\b|"
-    r"\b(?:premature|unexpected)(?:ly)?\s+end(?:s|ed|ing)?\b|"
+    rf"\b{_STREAM_END}\s+(?:prematurely|unexpectedly|abruptly|early)\b|"
+    rf"\b(?:premature|unexpected|abrupt)(?:ly)?\s+(?:(?:stream|file)\s+)?{_STREAM_END}\b|"
+    r"\bcut short\b|"
     r"end of file|short read|"
     r"\bEOF\b|read timeout|read timed out|incomplete input",
     re.IGNORECASE | re.ASCII,
@@ -623,13 +662,23 @@ _INPUT_OPERATION = re.compile(
     r"seek|seeking|retrieving a packet)\b",
     re.IGNORECASE | re.ASCII,
 )
-_PACKETS = r"\d+ packets?(?: \(\d+ bytes?\))?"
-_READ_SUMMARY = re.compile(
-    rf"(?:\[[^]\r\n]+\] )?(?:successfully )?"
-    rf"(?:read {_PACKETS}|{_PACKETS} read(?: \(\d+ bytes?\))?)"
-    r"(?: from input file)?(?: successfully)?\.?",
+_BYTE_COUNT = r"(?: \(\d+ bytes?\))?"
+_PACKETS = rf"\d+ packets?{_BYTE_COUNT}"
+_REPORT_PREFIX = re.compile(
+    r"^(?:\[[\w#/.:,-]+(?: @ [0-9a-fx]+)?\]\s+)?"
+    r"(?:input stream #\d+:\d+(?: \(\w+\))?:\s+|total:\s+)?",
     re.IGNORECASE | re.ASCII,
 )
+_READ_SUMMARY = re.compile(
+    rf"(?:successfully )?(?:read {_PACKETS}|{_PACKETS} (?:read|demuxed){_BYTE_COUNT})"
+    rf"(?: from input file)?(?: successfully{_BYTE_COUNT})?",
+    re.IGNORECASE | re.ASCII,
+)
+_DECODE_SUMMARY = re.compile(
+    r"\d+ frames? (?:successfully )?decoded(?: \(\d+ samples?\))?|0 (?:decoding )?errors?",
+    re.IGNORECASE | re.ASCII,
+)
+_INPUT_FILE_LABEL = re.compile(r"input file #\d+ \(<path>\):", re.IGNORECASE | re.ASCII)
 _FAILURE_WORD = re.compile(
     r"\b(?:error|errors|fail|failed|failure|cannot|can't|could not|unable|invalid|corrupt|corrupted|"
     r"truncated|truncation|incomplete|timeout|timed out|aborted|inaccessible|unreadable)\b",
@@ -658,6 +707,18 @@ def _independent_failure(stderr: str, start: int, end: int) -> bool:
     return False
 
 
+def _is_read_report(line: str) -> bool:
+    """Принимает только целую сводку без ошибок, включая счётчики кадров и сэмплов."""
+    report = _REPORT_PREFIX.sub("", line.strip(), count=1)
+    if _INPUT_FILE_LABEL.fullmatch(report):
+        return True
+    fields = re.split(r"[,;]", report.rstrip(".;"), maxsplit=3)
+    return all(
+        _READ_SUMMARY.fullmatch(field.strip()) or _DECODE_SUMMARY.fullmatch(field.strip())
+        for field in fields
+    )
+
+
 def _failure_reason(stderr: str) -> _FailureReason:
     """Сбой чтения важнее несовместимости независимо от порядка сообщений."""
     if _READ_ERROR.search(stderr):
@@ -666,9 +727,9 @@ def _failure_reason(stderr: str) -> _FailureReason:
     # При уровне error сообщение о чтении нельзя списывать на несовместимость
     # кодека. Нейтральная статистика должна занимать всю строку.
     for line in re.finditer(r"[^\r\n]+", stderr):
+        if _is_read_report(line.group()):
+            continue
         if _INPUT_OPERATION.search(stderr, *line.span()):
-            if _READ_SUMMARY.fullmatch(line.group().strip()):
-                continue
             return _FailureReason.READ_ERROR
         if _independent_failure(stderr, *line.span()):
             independent_error = True
@@ -1119,11 +1180,7 @@ def _run_command(
     stderr = completed.stderr or ""
     if completed.returncode != 0 or stderr.strip():
         # Имена каталогов в повторённой команде не являются признаками ошибки.
-        diagnostic = stderr
-        for argument in command[1:]:
-            if os.path.isabs(argument):
-                diagnostic = diagnostic.replace(argument, "<path>")
-        reason = _failure_reason(diagnostic)
+        reason = _failure_reason(_without_command_paths(stderr, command))
         detail = ": ".join(filter(None, (reason.value, _stderr_tail(stderr))))
         status = f"{operation} завершился с кодом {completed.returncode}"
         if completed.returncode == 0:
@@ -1138,6 +1195,20 @@ def _run_command(
         raise _CommandFailedError(f"{status}{suffix}", reason)
     logger.info("%s завершён успешно за %.3f с.", operation, elapsed)
     return completed
+
+
+def _without_command_paths(stderr: str, command: list[str]) -> str:
+    """Нормализует лишь копию диагностики для классификации, сохраняя исходный текст ошибки."""
+    paths = {arg for arg in command[1:] if os.path.isabs(arg)}
+    if os.name == "nt":
+        paths = {path.replace("\\", "/") for path in paths}
+        stderr = stderr.replace("\\", "/")
+    for path in sorted(paths, key=len, reverse=True):
+        if os.name == "nt":
+            stderr = re.sub(re.escape(path), "<path>", stderr, flags=re.IGNORECASE)
+        else:
+            stderr = stderr.replace(path, "<path>")
+    return stderr
 
 
 def _stderr_tail(value: str | None) -> str:
@@ -1201,7 +1272,7 @@ def _verify_stream_tags(
 ) -> None:
     expected = _media_tags(source, label)
     actual = _media_tags(output, label)
-    for key in ("language", "handler_name"):
+    for key in ("language", "handler_name", "creation_time", "timecode"):
         if key in expected and expected[key] != actual.get(key):
             raise VideoRebuildError(f"Не сохранено поле метаданных {label} {key}.")
 

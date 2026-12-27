@@ -18,12 +18,16 @@ def test_run_web_script_is_windows_powershell_51_safe() -> None:
     assert "already running" in script
 
 
-def test_busy_port_requires_one_healthy_service(tmp_path: Path) -> None:
+def _prepare_script(tmp_path: Path) -> None:
     script = tmp_path / "run_web.ps1"
     script.write_bytes((PROJECT_ROOT / script.name).read_bytes())
     python = tmp_path / ".venv" / "Scripts" / "python.exe"
     python.parent.mkdir(parents=True)
     python.touch()
+
+
+def test_busy_port_requires_one_healthy_service(tmp_path: Path) -> None:
+    _prepare_script(tmp_path)
     service = "ocr-video-frame-sorting"
     healthy = {"service": service, "status": "ok", "version": "1.0.0"}
     rejected = [
@@ -69,3 +73,39 @@ for ($i = 0; $i -lt $lines.Length; ++$i) {
     assert result.stdout.count("already running") == 1
     outcomes = [line for line in result.stdout.splitlines() if line in {"ready", "busy"}]
     assert outcomes == ["ready"] + ["busy"] * (len(bodies) - 1)
+
+
+def test_health_check_never_follows_redirect(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    _prepare_script(tmp_path)
+    requests = []
+
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            if self.path == "/api/health":
+                self.send_response(302)
+                self.send_header("Location", "/other")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"service":"ocr-video-frame-sorting","status":"ok"}')
+
+    with HTTPServer(("127.0.0.1", 0), Health) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                 "-File", "run_web.ps1", "-HostAddress", "127.0.0.1", "-Port", str(server.server_port)],
+                cwd=tmp_path, capture_output=True, timeout=30,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+    assert requests == ["/api/health"]
+    assert result.returncode != 0 and b"busy by PID" in result.stderr
+    assert b"already running" not in result.stdout

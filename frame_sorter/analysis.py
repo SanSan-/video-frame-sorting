@@ -22,6 +22,7 @@ from frame_sorter.io_utils import (
     UNDO_VERSION,
     atomic_write_json,
     atomic_write_text,
+    confirm_sequence,
     expand_user_path,
     file_sha256,
     frame_snapshot,
@@ -37,7 +38,7 @@ from frame_sorter.models import (
     DuplicateMatch,
     FrameSequence,
 )
-from frame_sorter.windows_files import protect_plan_peer, watch_directory
+from frame_sorter.windows_files import protect_plan_peer
 
 ALGORITHM_VERSION = "local-return-v3"
 DEFAULT_PLAN_NAME = "frame-sort-plan.csv"
@@ -138,7 +139,7 @@ def _analyze_sequence(
     snapshot_sha256 = snapshot_digest(snapshot)
     plan_id = sort_plan_id(active_settings, snapshot_sha256, order, sequence.base_transaction_id)
     _raise_if_cancelled(cancel_check)
-    _check_current_sequence(sequence)
+    confirm_sequence(sequence)
     _publish_plan(
         sequence,
         csv_path,
@@ -170,16 +171,6 @@ def _analyze_sequence(
         large_edges_before=int(metrics["large_edges_before"]),
         large_edges_after=int(metrics["large_edges_after"]),
     )
-
-
-def _check_current_sequence(sequence: FrameSequence) -> None:
-    """Обнаруживает в том числе изменения уже прочитанных записей каталога."""
-    try:
-        with watch_directory(sequence.folder) as changed:
-            if validate_frames_directory(sequence.folder) != sequence or changed():
-                raise ValidationError("Каталог кадров изменился во время анализа.")
-    except OSError as exc:
-        raise ValidationError(f"Не удалось проверить каталог кадров: {exc}") from exc
 
 
 def _load_features(

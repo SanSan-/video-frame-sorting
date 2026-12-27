@@ -180,3 +180,101 @@ def test_metadata_maps_selected_audio_and_accepts_equivalent_chapter_scale(
     assert _option(build, "-map_metadata") == "1"
     probes = [command for command in commands if "-show_format" in command]
     assert len(probes) == 2 and all("-show_chapters" in command for command in probes)
+
+
+@pytest.mark.parametrize("stream", [0, 1])
+@pytest.mark.parametrize("field,value", [
+    ("creation_time", "2021-10-23T12:34:56.000000Z"),
+    ("timecode", "01:21:00:00"),
+])
+def test_loss_of_selected_track_field_blocks_publication(
+    metadata_folder: Path, monkeypatch: pytest.MonkeyPatch, stream: int, field: str, value: str
+) -> None:
+    payload = _metadata_payload(1)
+    if field == "creation_time":
+        payload["format"]["tags"][field] = value
+    output = deepcopy(payload)
+    payload["streams"][stream]["tags"][field] = value
+    _stub_media_tools(monkeypatch, payload, output)
+
+    with pytest.raises(video.VideoRebuildError, match=field) as error:
+        video.rebuild_video(metadata_folder)
+
+    assert value not in str(error.value)
+    assert list(metadata_folder.parent.glob("*.mp4")) == [metadata_folder.parent / "frames.mp4"]
+
+
+def _track_fields(path: Path) -> dict[str, dict[str, str]]:
+    result = subprocess.run([
+        video._resolve_tool("ffprobe"), "-v", "error", "-of", "json", "-show_entries",
+        "stream=codec_type:stream_tags=creation_time,timecode:format_tags=creation_time", str(path),
+    ], check=True, capture_output=True, timeout=30)
+    payload = json.loads(result.stdout)
+    return {
+        "container": payload["format"].get("tags", {}),
+        **{s["codec_type"]: s.get("tags", {}) for s in payload["streams"]},
+    }
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="FFmpeg или ffprobe не установлен",
+)
+@pytest.mark.parametrize("with_timecode", [False, True])
+def test_real_track_dates_and_timecode(
+    frame_directory: Path, tmp_path: Path, with_timecode: bool
+) -> None:
+    original = tmp_path / "camera.mp4"
+    output = tmp_path / "rebuilt.mp4"
+    command = [
+        video._resolve_tool("ffmpeg"), "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=12:duration=1",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1",
+        "-c:v", "libx264", "-bf", "0", "-c:a", "aac",
+        "-metadata", "creation_time=2021-10-23T12:34:56Z",
+    ]
+    if with_timecode:
+        command.extend(["-metadata:s:v:0", "timecode=01:21:00:00"])
+    _run_real([*command, str(original)])
+    if not with_timecode:
+        # В короткой записи FFmpeg создаёт ровно два набора заголовков версии 0.
+        payload = bytearray(original.read_bytes())
+        for marker in (b"tkhd", b"mdhd"):
+            assert payload.count(marker) == 2
+            start = 0
+            for days in (1, 2):
+                start = payload.index(marker, start) + 8
+                seconds = int.from_bytes(payload[start:start + 4], "big")
+                payload[start:start + 4] = (seconds + days * 86400).to_bytes(4, "big")
+        original.write_bytes(payload)
+    before = original.read_bytes()
+    tags = _track_fields(original)
+    if with_timecode:
+        assert tags["video"]["timecode"] == "01:21:00:00"
+    else:
+        assert tags == {
+            kind: {"creation_time": f"2021-10-{day}T12:34:56.000000Z"}
+            for day, kind in enumerate(("container", "video", "audio"), 23)
+        }
+    try:
+        video.rebuild_video(frame_directory, original, output)
+    except video.VideoRebuildError as exc:
+        assert with_timecode and "timecode" in str(exc), str(exc)
+        assert not output.exists()
+    else:
+        after = _track_fields(output)
+        for kind in ("container", "video", "audio"):
+            assert after[kind] == tags[kind]
+    assert original.read_bytes() == before
+
+
+def test_bad_track_header_prevents_publication(
+    metadata_folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _metadata_payload(1)
+    source["streams"][0]["tags"]["creation_time"] = "2021-10-24T12:34:56Z"
+    _stub_media_tools(monkeypatch, source, source)
+    before = set(metadata_folder.parent.iterdir())
+    with pytest.raises(video.VideoRebuildError, match="creation_time"):
+        video.rebuild_video(metadata_folder)
+    assert set(metadata_folder.parent.iterdir()) == before

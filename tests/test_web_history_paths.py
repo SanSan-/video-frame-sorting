@@ -112,6 +112,8 @@ def test_journal_invalid_paths_block_cli_and_api(
     monkeypatch.setattr(cli, "setup_logging", lambda: logging.getLogger("test_path_length"))
 
     for invalid in (
+        "//?/C:/frames/plan.csv", "//?/UNC/server/share/plan.csv",
+        r"\\?/C:\frames\..\plan.csv", r"/\?\C:\frames\plan.csv", r"\/?\UNC\host\share\plan.csv",
         r"\\?\C:\frames\\plan.csv", r"\\?\UNC\server\share\frames\\plan.csv",
         r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\frames\\plan.csv",
         r"\\?\C:\frames/plan.csv", r"\\?\C:\frames\.\plan.csv", r"\\?\C:\frames\..\plan.csv",
@@ -132,7 +134,10 @@ def test_journal_invalid_paths_block_cli_and_api(
         assert any(journal.name in line and "csv_path" in line for line in state["warnings"])
         assert _transaction_files(folder) == before
 
-    for valid in (r"\\?\C:\frames\missing.csv", r"C:\frames\\missing.csv"):
+    for valid in (
+        r"\\?\C:\frames\missing.csv", r"C:\frames\\missing.csv",
+        r"\\?\UNC\host\share\missing.csv", "//host/share/missing.csv",
+    ):
         data["csv_path"] = valid
         atomic_write_json(journal, data)
         assert _refresh(folder)["actions"]["rename"]
