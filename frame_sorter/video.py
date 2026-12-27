@@ -611,7 +611,9 @@ _READ_ERROR = re.compile(
     r"input/output error|i/o error|partial file|moov atom not found|"
     r"corrupt packet|packet corrupt|invalid packet|"
     r"permission denied|no such file or directory|input buffer underrun|"
-    r"ended prematurely|unexpected end of|premature end of|end of file|short read|"
+    r"\bend(?:s|ed|ing)?\s+(?:prematurely|unexpectedly)\b|"
+    r"\b(?:premature|unexpected)(?:ly)?\s+end(?:s|ed|ing)?\b|"
+    r"end of file|short read|"
     r"\bEOF\b|read timeout|read timed out|incomplete input",
     re.IGNORECASE | re.ASCII,
 )
@@ -621,8 +623,11 @@ _INPUT_OPERATION = re.compile(
     r"seek|seeking|retrieving a packet)\b",
     re.IGNORECASE | re.ASCII,
 )
+_PACKETS = r"\d+ packets?(?: \(\d+ bytes?\))?"
 _READ_SUMMARY = re.compile(
-    r"(?:\[[^]\r\n]+\] )?read \d+ packets? from input file\.?",
+    rf"(?:\[[^]\r\n]+\] )?(?:successfully )?"
+    rf"(?:read {_PACKETS}|{_PACKETS} read(?: \(\d+ bytes?\))?)"
+    r"(?: from input file)?(?: successfully)?\.?",
     re.IGNORECASE | re.ASCII,
 )
 _FAILURE_WORD = re.compile(

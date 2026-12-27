@@ -475,3 +475,94 @@ def test_retry_after_partial_undo_cleanup_with_unrelated_stage(
     assert content_hashes(folder) == original
     assert _read(journal)["status"] == "rolled_back"
     assert analyze_folder(folder).csv_path == plan.csv_path
+
+
+def _block_foreign_name(folder: Path, context, part: str) -> Path:
+    plan = analyze_folder(folder)
+    rename = os.rename
+    locked = []
+
+    def occupy(source, target):
+        if target.name.startswith("frame-sort-undo-") and target.name.endswith(part):
+            target.write_bytes(b"another owner")
+            locked.append(target.open("rb"))
+        rename(source, target)
+
+    context.setattr(os, "rename", occupy)
+    try:
+        with pytest.raises(TransactionError):
+            apply_rename(folder, plan.csv_path)
+        assert _read(_journal(folder))["status"] == "rollback_sources"
+        with pytest.raises(TransactionError, match="незавершённая"):
+            analyze_folder(folder)
+    finally:
+        for stream in locked:
+            stream.close()
+    foreign, = folder.glob(f"frame-sort-undo-*.{part}")
+    return foreign
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Блокировка удаления в Windows")
+@pytest.mark.parametrize("part", ["csv", "meta.json"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_recovery_preserves_same_foreign_file(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, part: str, explicit: bool,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    with monkeypatch.context() as context:
+        foreign = _block_foreign_name(folder, context, part)
+    assert not list(folder.glob(".frame-sort-*.tmp"))
+    journal = _journal(folder)
+    identity = renamer._file_identity(foreign)
+    recover_transaction(folder, journal if explicit else None)
+    assert _read(journal)["status"] == "rolled_back"
+    assert renamer._file_identity(foreign) == identity
+    assert foreign.read_bytes() == b"another owner"
+    assert content_hashes(folder) == original
+    preview_rename(folder, analyze_folder(folder).csv_path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Блокировка удаления в Windows")
+@pytest.mark.parametrize("damage", ["replace", "missing", "invalid", "owner"])
+def test_conflict_must_still_be_identified(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    folder = frame_directory
+    with monkeypatch.context() as context:
+        foreign = _block_foreign_name(folder, context, "csv")
+    journal = _journal(folder)
+    data = _read(journal)
+    if damage == "replace":
+        foreign.rename(folder / "previous.csv")
+        foreign.write_bytes(b"different owner")
+    elif damage == "missing":
+        del data["undo_conflicts"]
+    elif damage == "owner":
+        data["undo_files"].clear()
+    else:
+        data["undo_conflicts"][foreign.name] = [0, 0]
+    io_utils.atomic_write_json(journal, data)
+    _check_uncertain_owner(folder, foreign)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Блокировка удаления в Windows")
+def test_conflict_journal_failure_keeps_stage(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = frame_directory
+    write = renamer.atomic_write_json
+
+    def interrupt(path, data, **kwargs):
+        if "undo_conflicts" in data:
+            raise OSError("сбой регистрации конфликта")
+        write(path, data, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(renamer, "atomic_write_json", interrupt)
+        foreign = _block_foreign_name(folder, context, "csv")
+    stage, = folder.glob(".frame-sort-undo-*.tmp")
+    recover_transaction(folder)
+    assert not stage.exists()
+    assert foreign.read_bytes() == b"another owner"
+    assert _read(_journal(folder))["status"] == "rolled_back"

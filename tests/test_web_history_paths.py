@@ -96,20 +96,25 @@ def test_web_undo_and_rebuild_require_local_pair(frame_directory: Path) -> None:
     assert apply_rename(folder, external).journal_path.is_file()
 
 
-def test_earlier_journal_invalid_paths_block_cli_and_api(
+@pytest.mark.parametrize("latest", [False, True])
+def test_journal_invalid_paths_block_cli_and_api(
     frame_directory: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    latest: bool,
 ) -> None:
     folder = frame_directory
     first = apply_rename(folder, analyze_folder(folder).csv_path)
-    apply_rename(folder, first.undo_csv_path)
+    second = apply_rename(folder, first.undo_csv_path)
     plan = analyze_folder(folder)
-    journal = first.journal_path
+    journal = (second if latest else first).journal_path
     data = json.loads(journal.read_text(encoding="utf-8"))
     prefix = "C:\\" + ("a" * 250 + "\\") * 130
     stem = prefix + "x" * (32766 - len(prefix) - len("a.csv"))
     monkeypatch.setattr(cli, "setup_logging", lambda: logging.getLogger("test_path_length"))
 
     for invalid in (
+        r"\\?\C:\frames\\plan.csv", r"\\?\UNC\server\share\frames\\plan.csv",
+        r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\frames\\plan.csv",
+        r"\\?\C:\frames/plan.csv", r"\\?\C:\frames\.\plan.csv", r"\\?\C:\frames\..\plan.csv",
         stem + "aa.csv", stem + "\U0001f4c4.csv",
         r"\\\share\plan.csv", r"\\?\UNC\\share\plan.csv",
         r"\\server\\plan.csv", r"\\?\UNC\server\\plan.csv",
@@ -126,6 +131,12 @@ def test_earlier_journal_invalid_paths_block_cli_and_api(
         assert not any(state["actions"].values())
         assert any(journal.name in line and "csv_path" in line for line in state["warnings"])
         assert _transaction_files(folder) == before
+
+    for valid in (r"\\?\C:\frames\missing.csv", r"C:\frames\\missing.csv"):
+        data["csv_path"] = valid
+        atomic_write_json(journal, data)
+        assert _refresh(folder)["actions"]["rename"]
+        preview_rename(folder, plan.csv_path)
 
     data["csv_path"] = stem + "a.csv"
     atomic_write_json(journal, data)

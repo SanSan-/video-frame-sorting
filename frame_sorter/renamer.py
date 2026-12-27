@@ -11,6 +11,7 @@ import os
 import re
 import uuid
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, NoReturn
 
@@ -39,7 +40,14 @@ from frame_sorter.io_utils import (
     validate_frames_directory,
 )
 from frame_sorter.models import AnalysisSettings, FrameSequence, RenamePreview, RenameResult
-from frame_sorter.windows_files import mark_for_deletion, read_lock, windows_file
+from frame_sorter.windows_files import (
+    mark_for_deletion,
+    pending_journal,
+    read_lock,
+    restore_pending_journal,
+    watch_directory,
+    windows_file,
+)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 LOCK_FILE_NAME = ".frame-sort.lock"
@@ -309,12 +317,43 @@ def _publish_undo_pair(
         )
         journal["undo_csv_path"] = str(undo_csv)
         journal["undo_plan_id"] = undo_plan_id
-        # Windows допускает изменение времени даже при запрете записи и замены файла.
-        _set_status(
-            journal_path, journal, "completed",
-            before_replace=lambda: _check_target_metadata(sequence.folder, snapshot),
-        )
+        _complete_verified(sequence.folder, snapshot, journal_path, journal)
     return undo_csv
+
+
+def _complete_verified(
+    folder: Path, snapshot: list[dict[str, int | str]], path: Path, journal: dict[str, Any],
+) -> None:
+    """Windows разрешает изменение времени даже при удержании JPEG на чтение."""
+    with watch_directory(folder) as changed:
+        def verify_changes() -> None:
+            if changed():
+                # Windows также сообщает об изменении времени .frame-sort-state.
+                with watch_directory(folder) as repeated:
+                    _check_target_metadata(folder, snapshot)
+                    if repeated():
+                        raise TransactionError("Изменились метаданные JPEG при завершении транзакции.")
+
+        def verify() -> None:
+            _check_target_metadata(folder, snapshot)
+            verify_changes()
+
+        def commit(temporary: Path, target: Path) -> None:
+            if os.name != "nt":
+                os.replace(temporary, target)
+                return
+            with pending_journal(temporary):
+                os.replace(temporary, target)
+                try:
+                    verify_changes()
+                except (Exception, KeyboardInterrupt):
+                    atomic_write_json(target, journal, publish=restore_pending_journal)
+                    raise
+
+        atomic_write_json(
+            path, {**journal, "status": "completed"}, before_replace=verify, publish=commit,
+        )
+        journal["status"] = "completed"
 
 
 def _run_rename_phase(
@@ -886,7 +925,7 @@ def _rollback_transaction(
     _set_status(journal_path, journal, "rollback_sources")
     _restore_sources(entries)
     _verify_restored_sources(entries)
-    _remove_unfinished_undo(folder, journal)
+    _remove_unfinished_undo(folder, journal_path, journal)
     _check_temporary_files(folder, journal["transaction_id"], set())
     _set_status(journal_path, journal, "rolled_back")
 
@@ -896,7 +935,7 @@ def _file_identity(file: Path | int) -> list[int]:
     return [stat.st_dev, stat.st_ino]
 
 
-def _remove_unfinished_undo(folder: Path, journal: dict[str, Any]) -> None:
+def _remove_unfinished_undo(folder: Path, journal_path: Path, journal: dict[str, Any]) -> None:
     """Удаляет только подтверждённые части пары, включая остатки до регистрации."""
     owned = journal.get("undo_files", {})
     stages = journal.get("undo_stages", {})
@@ -906,14 +945,55 @@ def _remove_unfinished_undo(folder: Path, journal: dict[str, Any]) -> None:
     names = (f"{stem}.csv", f"{stem}.meta.json")
     if not stages.keys() <= set(names):
         raise TransactionError("Неизвестное назначение обратного плана.")
+    conflicts = journal.get("undo_conflicts", {})
+    if not isinstance(conflicts, dict) or not conflicts.keys() <= set(names):
+        raise TransactionError("Неверный список конфликтов обратного плана.")
     for name in names:
-        temporary = _undo_stage_names(folder, name, stages, owned)
-        for stage in temporary:
-            _remove_undo_part(folder / stage, owned.get(stage))
         final = folder / name
+        for stage in _undo_stage_names(folder, name, stages, owned):
+            _remove_undo_part(
+                folder / stage, owned.get(stage),
+                before_delete=partial(_record_conflict, final, journal_path, journal),
+            )
         if _part_present(final):
-            # При занятом конечном имени собственный файл остался во временном.
-            _remove_undo_part(final, owned.get(name), allow_foreign=bool(temporary))
+            _clean_final_part(final, journal)
+
+
+def _record_conflict(final: Path, journal_path: Path, journal: dict[str, Any]) -> None:
+    """Сохраняет доказательство, пока собственный временный файл ещё удерживается."""
+    conflicts = journal.get("undo_conflicts", {})
+    if final.name in conflicts or not _part_present(final):
+        return
+    owner = journal["undo_files"].get(final.name)
+    other = _file_identity(final)
+    if not _valid_file_identity(owner) or not _valid_file_identity(other):
+        raise TransactionError(f"Не подтверждена принадлежность файла обратного плана: {final.name}")
+    if other != owner:
+        updated = {**conflicts, final.name: other}
+        atomic_write_json(journal_path, {**journal, "undo_conflicts": updated})
+        journal["undo_conflicts"] = updated
+
+
+def _clean_final_part(path: Path, journal: dict[str, Any]) -> None:
+    owned = journal.get("undo_files", {})
+    owner = owned.get(path.name)
+    conflicts = journal.get("undo_conflicts", {})
+    if path.name not in conflicts:
+        _remove_undo_part(path, owner)
+        return
+    other = conflicts[path.name]
+    if (
+        not _valid_file_identity(owner) or not _valid_file_identity(other) or owner == other
+        or owner != owned.get(journal.get("undo_stages", {}).get(path.name))
+    ):
+        raise TransactionError(f"Не подтверждён конфликт файла обратного плана: {path.name}")
+    if os.name == "nt":
+        with windows_file(path, delete=True) as descriptor:
+            actual = _file_identity(descriptor)
+    else:
+        actual = _file_identity(path)
+    if actual != other:
+        raise TransactionError(f"Сменился владелец файла обратного плана: {path.name}")
 
 
 def _undo_stage_names(
@@ -971,23 +1051,22 @@ def _part_present(path: Path) -> bool:
     return True
 
 
-def _remove_undo_part(path: Path, owner: Any, *, allow_foreign: bool = False) -> None:
-    error = f"Не подтверждена принадлежность файла обратного плана: {path.name}"
-    if not _valid_file_identity(owner):
-        raise TransactionError(error)
+def _remove_undo_part(
+    path: Path, owner: Any, *, before_delete: Callable[[], None] | None = None,
+) -> None:
+    def verify(file: Path | int) -> None:
+        if not _valid_file_identity(owner) or _file_identity(file) != owner:
+            raise TransactionError(f"Не подтверждена принадлежность файла обратного плана: {path.name}")
+        if before_delete is not None:
+            before_delete()
+
     if os.name == "nt":
         with windows_file(path, delete=True) as descriptor:
-            if _file_identity(descriptor) != owner:
-                if allow_foreign:
-                    return
-                raise TransactionError(error)
+            verify(descriptor)
             mark_for_deletion(descriptor)
-    elif _file_identity(path) == owner:
-        path.unlink()
-    elif allow_foreign:
-        return
     else:
-        raise TransactionError(error)
+        verify(path)
+        path.unlink()
     if _part_present(path):
         raise TransactionError(f"Не удалось удалить файл обратного плана: {path.name}")
 
@@ -1272,9 +1351,9 @@ def _find_recovery_journal(folder: Path, selected: Path | None) -> Path:
 
 
 def _set_status(
-    path: Path, journal: dict[str, Any], status: str, *, before_replace: Callable[[], None] | None = None,
+    path: Path, journal: dict[str, Any], status: str,
 ) -> None:
-    atomic_write_json(path, {**journal, "status": status}, before_replace=before_replace)
+    atomic_write_json(path, {**journal, "status": status})
     journal["status"] = status
 
 

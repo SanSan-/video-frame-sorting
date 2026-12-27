@@ -591,7 +591,10 @@ def test_no_moves_still_verifies_every_file(frame_directory: Path) -> None:
 
 @pytest.mark.parametrize("operation", ["sort", "no_moves", "undo"])
 @pytest.mark.parametrize(
-    "change", ["before_verification", "after_publication", "extra_jpeg", "writing_journal"]
+    "change", [
+        "before_verification", "after_publication", "extra_jpeg", "writing_journal",
+        "last_frame", "commit",
+    ],
 )
 def test_jpeg_snapshot_must_stay_current_until_completion(
     frame_directory: Path, monkeypatch: pytest.MonkeyPatch, operation: str, change: str
@@ -614,7 +617,7 @@ def test_jpeg_snapshot_must_stay_current_until_completion(
 
     def change_frame(path: Path, data: dict, **options) -> None:
         write(path, data, **options)
-        if change == "writing_journal":
+        if change in {"writing_journal", "last_frame", "commit"}:
             return
         if change == "before_verification":
             if data.get("status") != "verifying" or "undo_stages" in data:
@@ -624,7 +627,9 @@ def test_jpeg_snapshot_must_stay_current_until_completion(
         alter_target()
 
     def alter_target() -> None:
-        name = preview.first_changes[0][1] if preview.first_changes else next(iter(original))
+        name = min(original) if change == "last_frame" else (
+            preview.first_changes[0][1] if preview.first_changes else next(iter(original))
+        )
         frame = frame_directory / name
         if change == "extra_jpeg":
             extra.write_bytes(frame.read_bytes())
@@ -635,10 +640,50 @@ def test_jpeg_snapshot_must_stay_current_until_completion(
     write_text = io_utils._write_text
 
     def change_during_flush(descriptor: int, text: str) -> None:
+        nonlocal pending
         write_text(descriptor, text)
-        if change == "writing_journal" and '"status": "completed"' in text:
-            alter_target()
+        if '"status": "completed"' in text:
+            pending = True
+            if change == "writing_journal":
+                alter_target()
 
+    check, lstat, replace = renamer._check_target_metadata, Path.lstat, os.replace
+    pending = False
+
+    def late_metadata(root, snapshot):
+        def read_info(path):
+            info = lstat(path)
+            if path.name == snapshot[-1]["name"]:
+                alter_target()
+            return info
+
+        with monkeypatch.context() as inspection:
+            if change == "last_frame" and pending:
+                inspection.setattr(Path, "lstat", read_info)
+            check(root, snapshot)
+
+    def publish(source, target):
+        nonlocal pending
+        if change == "commit" and pending:
+            pending = False
+            alter_target()
+            replace(source, target)
+            if os.name == "nt":
+                journal_path = Path(target)
+                with pytest.raises(PermissionError):
+                    journal_path.read_bytes()
+        else:
+            replace(source, target)
+
+    rollback = renamer._rollback_after_failure
+
+    def check_reverted(root, path, journal, error):
+        assert json.loads(path.read_text(encoding="utf-8"))["status"] == "verifying"
+        return rollback(root, path, journal, error)
+
+    monkeypatch.setattr(renamer, "_rollback_after_failure", check_reverted)
+    monkeypatch.setattr(renamer, "_check_target_metadata", late_metadata)
+    monkeypatch.setattr(os, "replace", publish)
     monkeypatch.setattr(io_utils, "_write_text", change_during_flush)
     monkeypatch.setattr(renamer, "atomic_write_json", change_frame)
     reason = "Набор итоговых JPEG" if change == "extra_jpeg" else "метаданные JPEG"

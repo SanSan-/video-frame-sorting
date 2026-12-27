@@ -10,7 +10,6 @@ import os
 import re
 from collections import defaultdict
 from contextlib import nullcontext
-from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,6 +23,7 @@ from frame_sorter.io_utils import (
     atomic_write_json,
     atomic_write_text,
     expand_user_path,
+    file_sha256,
     frame_snapshot,
     metadata_path_for,
     protected_frames,
@@ -37,7 +37,7 @@ from frame_sorter.models import (
     DuplicateMatch,
     FrameSequence,
 )
-from frame_sorter.windows_files import protect_plan_peer
+from frame_sorter.windows_files import protect_plan_peer, watch_directory
 
 ALGORITHM_VERSION = "local-return-v3"
 DEFAULT_PLAN_NAME = "frame-sort-plan.csv"
@@ -138,8 +138,7 @@ def _analyze_sequence(
     snapshot_sha256 = snapshot_digest(snapshot)
     plan_id = sort_plan_id(active_settings, snapshot_sha256, order, sequence.base_transaction_id)
     _raise_if_cancelled(cancel_check)
-    if validate_frames_directory(sequence.folder) != sequence:
-        raise ValidationError("Каталог кадров изменился во время анализа.")
+    _check_current_sequence(sequence)
     _publish_plan(
         sequence,
         csv_path,
@@ -171,6 +170,16 @@ def _analyze_sequence(
         large_edges_before=int(metrics["large_edges_before"]),
         large_edges_after=int(metrics["large_edges_after"]),
     )
+
+
+def _check_current_sequence(sequence: FrameSequence) -> None:
+    """Обнаруживает в том числе изменения уже прочитанных записей каталога."""
+    try:
+        with watch_directory(sequence.folder) as changed:
+            if validate_frames_directory(sequence.folder) != sequence or changed():
+                raise ValidationError("Каталог кадров изменился во время анализа.")
+    except OSError as exc:
+        raise ValidationError(f"Не удалось проверить каталог кадров: {exc}") from exc
 
 
 def _load_features(
@@ -458,8 +467,20 @@ def _publish_plan(
     for position, source_index in enumerate(order):
         writer.writerow((position, sequence.frames[source_index].name))
     csv_text = output.getvalue()
-    publish = partial(_publish_plan_file, sequence.folder, csv_path)
-    atomic_write_text(csv_path, csv_text, publish=publish)
+    csv_digest = hashlib.sha256(csv_text.encode("utf-8")).hexdigest()
+    csv_info: os.stat_result
+
+    def publish_csv(temporary: Path, target: Path) -> None:
+        nonlocal csv_info
+        csv_info = temporary.lstat()
+        _publish_plan_file(sequence.folder, csv_path, temporary, target)
+
+    def publish_metadata(temporary: Path, target: Path) -> None:
+        _publish_plan_file(
+            sequence.folder, csv_path, temporary, target, expected_csv=(csv_info, csv_digest),
+        )
+
+    atomic_write_text(csv_path, csv_text, publish=publish_csv)
     metadata: dict[str, Any] = {
         "schema_version": 1,
         "algorithm_version": ALGORITHM_VERSION,
@@ -469,7 +490,7 @@ def _publish_plan(
         "naming_mode": sequence.naming_mode,
         "target_names": list(sequence.target_names),
         "frame_count": len(sequence.frames),
-        "csv_sha256": hashlib.sha256(csv_text.encode("utf-8")).hexdigest(),
+        "csv_sha256": csv_digest,
         "snapshot_sha256": snapshot_sha256,
         "snapshot": snapshot,
         "settings": settings.to_dict(),
@@ -494,10 +515,13 @@ def _publish_plan(
             for match in matches
         ],
     }
-    atomic_write_json(metadata_path, metadata, publish=publish)
+    atomic_write_json(metadata_path, metadata, publish=publish_metadata)
 
 
-def _publish_plan_file(folder: Path, csv_path: Path, temporary: Path, target: Path) -> None:
+def _publish_plan_file(
+    folder: Path, csv_path: Path, temporary: Path, target: Path, *,
+    expected_csv: tuple[os.stat_result, str] | None = None,
+) -> None:
     """Проверяет назначение после записи и удерживает соседнее имя до публикации."""
     peer = metadata_path_for(csv_path) if target == csv_path else csv_path
     _require_plan_destination(folder, csv_path)
@@ -507,6 +531,10 @@ def _publish_plan_file(folder: Path, csv_path: Path, temporary: Path, target: Pa
                 _require_plan_destination(folder, csv_path)
             elif peer == csv_path:
                 raise ValidationError("Перед записью метаданных исчез CSV.")
+            if expected_csv is not None:
+                info, digest = expected_csv
+                if not os.path.samestat(info, csv_path.lstat()) or file_sha256(csv_path) != digest:
+                    raise ValidationError("Перед записью метаданных CSV изменился.")
             if os.name == "nt" and not target.exists():
                 os.rename(temporary, target)
             else:

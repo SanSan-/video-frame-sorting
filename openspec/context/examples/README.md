@@ -129,6 +129,9 @@
     подтверждается по её собственному плану и предыдущему поколению.
     В [test_web_app.py](../../../tests/test_web_app.py) тест `test_web_rechecks_all_journals_after_lock`
     меняет путь в более раннем журнале уже под блокировкой. Переименование и отмена отклоняются.
+    В [test_web_history_paths.py](../../../tests/test_web_history_paths.py) тест
+    `test_journal_invalid_paths_block_cli_and_api` проверяет исходный расширенный путь Windows в обоих
+    поколениях. После исправления пути отсутствующий внешний CSV не препятствует повтору.
     Условия задают [REN-002 и REN-005](../../specs/rename-transactions/spec.md) и
     [WEB-003](../../specs/local-web-workflow/spec.md).
 
@@ -175,6 +178,10 @@
     `test_swap_at_end_of_scan_rejected_before_decode` сохраняет размер и время изменения JPEG при замене.
     В `test_moved_undo_survives_late_plan_publication` обратную пару переносят перед публикацией CSV
     или метаданных. После отказа анализа по ней можно вернуть прежние имена.
+    В `test_separate_undo_moves_cannot_lose_the_metadata` части переносят по очереди, в том числе
+    при одинаковых байтах двух CSV. Строгий просмотр и отмена должны принять перенесённую пару.
+    В `test_last_scan_detects_an_earlier_change` при чтении последнего кадра меняют время первого
+    или добавляют JPEG. Прежний план сохраняется, повторный анализ стабильного каталога допустим.
     Условия задают [ANA-001 и ANA-005](../../specs/frame-analysis/spec.md).
 
 19. **Усечённый кадр и повторный откат.**
@@ -184,12 +191,20 @@
     В [test_transaction_cleanup.py](../../../tests/test_transaction_cleanup.py) тест
     `test_retry_after_partial_undo_cleanup_with_unrelated_stage` снимает блокировку метаданных
     после удаления CSV и повторяет восстановление при наличии чужого временного файла.
-    Условия задают [REN-002 и REN-004](../../specs/rename-transactions/spec.md).
+    В `test_recovery_preserves_same_foreign_file` конфликтующее имя занимает чужой файл с запретом
+    удаления. Повтор после снятия запрета завершает откат, а `test_conflict_must_still_be_identified`
+    проверяет сохранение блокировки при подмене файла или потере сведений о владельце.
+    В [test_renamer.py](../../../tests/test_renamer.py) тест
+    `test_jpeg_snapshot_must_stay_current_until_completion` меняет время JPEG при окончательной проверке
+    и записи журнала. Сортировка, отмена и применение без перемещений заканчиваются откатом.
+    Условия задают [REN-002, REN-003 и REN-004](../../specs/rename-transactions/spec.md).
 
 20. **Проверка звука и длительности до публикации.**
     В [test_video_validation.py](../../../tests/test_video_validation.py) тест
-    `test_mixed_audio_diagnostics_control_attempts_and_publication` меняет порядок сообщений FFmpeg,
-    а `test_real_audio_substitution_rejected_before_publication` подставляет при сборке другую дорожку AAC.
+    `test_mixed_audio_diagnostics_control_attempts_and_publication` меняет порядок сообщений FFmpeg.
+    Неожиданный конец файла останавливает выбор даже при несовместимом кодеке. При сообщении
+    об успешном чтении трёх пакетов без ошибки проверяется следующая дорожка.
+    В `test_real_audio_substitution_rejected_before_publication` при сборке подставляют другую дорожку AAC.
     В `test_output_requires_fixed_time_base` длительность 40 мс представлена как 3600 единиц по 1/90 000 с
     или одна единица в 1/25 с. Публикация допускается только в первом случае.
     Условия задают [VID-003, VID-005 и VID-007](../../specs/video-rebuild/spec.md).

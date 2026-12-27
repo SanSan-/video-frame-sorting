@@ -3,7 +3,72 @@
 import os
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
+
+
+@contextmanager
+def watch_directory(folder: Path) -> Iterator[Callable[[], bool]]:
+    """Сигнализирует об изменениях имён, атрибутов, времени или размера за весь обход."""
+    if os.name != "nt":
+        yield lambda: False
+        return
+
+    import _winapi
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    start = kernel.FindFirstChangeNotificationW
+    start.argtypes = (wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD)
+    start.restype = wintypes.HANDLE
+    close = kernel.FindCloseChangeNotification
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    # Даже без рекурсии замена журнала может менять время самого каталога состояния.
+    handle = start(str(folder), False, 0x01 | 0x04 | 0x08 | 0x10)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield lambda: _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+    finally:
+        close(handle)
+
+
+@contextmanager
+def pending_journal(path: Path) -> Iterator[None]:
+    """При переносе журнала разрешает смену имени, удерживая запрет чтения до проверки."""
+    import _winapi
+
+    share_delete = 4
+    handle = _winapi.CreateFile(
+        str(path), _winapi.GENERIC_READ, share_delete, 0, _winapi.OPEN_EXISTING, 0, 0,
+    )
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def restore_pending_journal(temporary: Path, target: Path) -> None:
+    """Атомарно возвращает проверяемый статус, пока отклонённый журнал закрыт для чтения."""
+    import ctypes
+    from ctypes import wintypes
+
+    name = str(target)
+    length = len(name.encode("utf-16-le"))
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [
+            ("flags", wintypes.DWORD), ("root", wintypes.HANDLE),
+            ("length", wintypes.DWORD), ("name", wintypes.WCHAR * (length // 2 + 1)),
+        ]
+
+    # FileRenameInfoEx допускает замену записи с открытым дескриптором FILE_SHARE_DELETE.
+    replace_existing = 1
+    posix_semantics = 2
+    info = RenameInfo(replace_existing | posix_semantics, None, length, name)
+    with windows_file(temporary, delete=True) as descriptor:
+        _set_file_info(descriptor, 22, info)
 
 
 def _open_handle(path: Path, *, writable: bool = False, delete: bool = False) -> int:
@@ -53,6 +118,13 @@ def windows_file(path: Path, *, writable: bool = False, delete: bool = False) ->
 
 def mark_for_deletion(descriptor: int) -> None:
     """Задаёт удаление проверенного файла при закрытии того же дескриптора."""
+    from ctypes import wintypes
+
+    file_disposition_info = 4
+    _set_file_info(descriptor, file_disposition_info, wintypes.BOOLEAN(1))
+
+
+def _set_file_info(descriptor: int, kind: int, info: object) -> None:
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -60,12 +132,7 @@ def mark_for_deletion(descriptor: int) -> None:
     set_info = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
     set_info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
     set_info.restype = wintypes.BOOL
-    file_disposition_info = 4
-    delete_file = wintypes.BOOLEAN(1)
-    if not set_info(
-        msvcrt.get_osfhandle(descriptor), file_disposition_info,
-        ctypes.byref(delete_file), ctypes.sizeof(delete_file),
-    ):
+    if not set_info(msvcrt.get_osfhandle(descriptor), kind, ctypes.byref(info), ctypes.sizeof(info)):
         raise ctypes.WinError(ctypes.get_last_error())
 
 

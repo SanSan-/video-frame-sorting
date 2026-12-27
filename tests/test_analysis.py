@@ -165,17 +165,24 @@ def test_csv_symlink_cannot_replace_jpeg(frame_directory: Path) -> None:
 def test_overlapping_publications_reject_mixed_pair(
     frame_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    result = analyze_folder(frame_directory)
+    previous_meta = result.metadata_path.read_bytes()
     write = analysis.atomic_write_text
 
     def publish_another_order(path: Path, text: str, **kwargs) -> None:
         write(path, text, **kwargs)
-        monkeypatch.setattr(analysis, "atomic_write_text", write)
-        monkeypatch.setattr(analysis, "_find_disruptive_returns", lambda *a, **kw: [])
+        context.setattr(analysis, "atomic_write_text", write)
+        context.setattr(analysis, "_find_disruptive_returns", lambda *a, **kw: [])
         other = analyze_folder(frame_directory)
         assert other.csv_path.read_text(encoding="utf-8") != text
 
-    monkeypatch.setattr(analysis, "atomic_write_text", publish_another_order)
-    result = analyze_folder(frame_directory)
+    with monkeypatch.context() as context:
+        context.setattr(analysis, "atomic_write_text", publish_another_order)
+        with pytest.raises(ValidationError, match="CSV изменился"):
+            analyze_folder(frame_directory)
+    preview_rename(frame_directory, result.csv_path)
+    # Внешнее смешение частей также должно быть замечено обоими строгими входами.
+    result.metadata_path.write_bytes(previous_meta)
     for operation in (preview_rename, apply_rename):
         with pytest.raises(ValidationError, match="CSV изменился"):
             operation(frame_directory, result.csv_path)
@@ -608,3 +615,93 @@ def test_both_plan_replacements_hold_neighbor_until_commit(
     assert attempts == [csv_path, metadata]
     assert incoming.read_bytes() == b"independent"
     assert preview_rename(folder, csv_path).plan_id == result.plan_id
+
+
+@pytest.mark.parametrize("addition", [False, True])
+def test_last_scan_detects_an_earlier_change(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, addition: bool
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder)
+    paths = (plan.csv_path, plan.metadata_path)
+    before = [path.read_bytes() for path in paths]
+    frames = sorted(folder.glob("*.jpg"))
+    shutil.copyfile(frames[-1], frames[8])
+    collect, entry = io_utils._collect_frame_paths, io_utils._frame_entry
+    seen = []
+
+    def check(index, path):
+        seen.append(path)
+        if len(seen) == len(frames):
+            first = seen[0]
+            if addition:
+                shutil.copyfile(first, folder / "VID_20260813_120000_00012.jpg")
+            else:
+                info = first.stat()
+                io_utils.os.utime(first, ns=(info.st_atime_ns, info.st_mtime_ns + 100_000_000))
+        return entry(index, path)
+
+    def last_scan(root):
+        with monkeypatch.context() as scan:
+            scan.setattr(io_utils, "_frame_entry", check)
+            return collect(root)
+
+    with monkeypatch.context() as context:
+        validate = analysis.validate_frames_directory
+
+        def start_validation(root):
+            result = validate(root)
+            context.setattr(io_utils, "_collect_frame_paths", last_scan)
+            return result
+
+        context.setattr(analysis, "validate_frames_directory", start_validation)
+        with pytest.raises(ValidationError, match="изменил"):
+            analyze_folder(folder)
+    assert len(seen) >= len(frames)
+    assert [path.read_bytes() for path in paths] == before
+    retry = analyze_folder(folder)
+    assert preview_rename(folder, retry.csv_path).plan_id == retry.plan_id
+
+
+@pytest.mark.parametrize("same_bytes", [False, True])
+def test_separate_undo_moves_cannot_lose_the_metadata(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, same_bytes: bool
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder)
+    if same_bytes:
+        apply_rename(folder, plan.csv_path)
+        plan = analyze_folder(folder)
+        assert preview_rename(folder, plan.csv_path).rename_count == 0
+    original = content_hashes(folder)
+    undo = apply_rename(folder, plan.csv_path).undo_csv_path
+    meta = io_utils.metadata_path_for(undo)
+    target, target_meta = plan.csv_path, plan.metadata_path
+    expected_csv, expected_meta = undo.read_bytes(), meta.read_bytes()
+    write, replace = io_utils._write_text, io_utils.os.replace
+
+    def move_csv(descriptor, text):
+        write(descriptor, text)
+        if text.startswith("{"):
+            assert (target.read_bytes() == expected_csv) == same_bytes
+            replace(undo, target)
+
+    def finish_move(source, dest):
+        if dest == target_meta:
+            replace(meta, dest)
+        replace(source, dest)
+
+    with monkeypatch.context() as context:
+        context.setattr(io_utils, "_write_text", move_csv)
+        context.setattr(io_utils.os, "replace", finish_move)
+        with pytest.raises(ValidationError):
+            analyze_folder(folder)
+    assert not undo.exists()
+    if meta.exists():
+        meta.replace(target_meta)
+    assert target.read_bytes() == expected_csv
+    assert target_meta.read_bytes() == expected_meta
+    assert not list(folder.glob(".*.tmp"))
+    preview_rename(folder, target)
+    apply_rename(folder, target)
+    assert content_hashes(folder) == original

@@ -434,6 +434,12 @@ def _valid_journal_csv_path(value: object) -> bool:
     # Предел Windows в 32 767 единиц UTF-16 включает завершающий ноль.
     if not isinstance(value, str) or len(value.encode("utf-16-le")) // 2 >= 32_767:
         return False
+    # У расширенного пути Windows разделители и компоненты передаются буквально.
+    # Path скрыл бы пустой компонент или точку ещё до проверки.
+    if value.startswith("\\\\?\\") and (
+        "/" in value or any(part in {"", ".", ".."} for part in value[4:].split("\\"))
+    ):
+        return False
     if ntpath.isreserved(value):
         return False
     path = Path(value)
