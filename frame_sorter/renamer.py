@@ -82,7 +82,7 @@ def _watch_plan(folder: Path) -> Iterator[None]:
     state = folder / STATE_DIRECTORY_NAME
     with ExitStack() as watches:
         try:
-            frames = watches.enter_context(watch_jpegs(folder))
+            frames = watches.enter_context(watch_jpegs(folder, include_history=True))
             history = watches.enter_context(watch_directory(state)) if state.is_dir() else None
         except OSError as exc:
             raise ValidationError(f"Не удалось установить наблюдение при проверке плана: {exc}") from exc
@@ -145,9 +145,7 @@ def recover_transaction(folder: str | Path, journal_path: str | Path | None = No
             if journal.name != f"transaction-{data.get('transaction_id')}.json":
                 raise TransactionError("Идентификатор транзакции не соответствует журналу.")
             entries = _journal_entries(root, data)
-            _rollback_transaction(root, journal, data, entries, status)
-            data["recovered"] = True
-            atomic_write_json(journal, data)
+            _rollback_transaction(root, journal, data, entries, status, recovered=True)
             return journal
     except Timeout as exc:
         raise TransactionError(f"Каталог уже занят другим процессом: {root}") from exc
@@ -220,7 +218,6 @@ def _prepare_transaction(
     transaction_id: str,
 ) -> tuple[Path, dict[str, Any], list[dict[str, Any]]]:
     state_dir = folder / STATE_DIRECTORY_NAME
-    state_dir.mkdir(parents=True, exist_ok=True)
     journal_path = state_dir / f"transaction-{transaction_id}.json"
     sizes = {frame.name: frame.size for frame in sequence.frames}
     hashes = {
@@ -398,16 +395,20 @@ def _confirm_installed_journal(
     changed: Callable[[], bool],
 ) -> None:
     """Читатели не могут открыть запись до завершения проверки и сброса данных."""
-    with mmap.mmap(ready, 0) as data:
-        _check_target_metadata(folder, snapshot)
+    def confirm_snapshot() -> None:
         if changed():
             raise TransactionError("Изменились метаданные JPEG при завершении транзакции.")
+
+    with mmap.mmap(ready, 0) as data:
+        _check_target_metadata(folder, snapshot)
+        confirm_snapshot()
+        # До последней сверки на диске и в отображении остаётся verifying.
+        os.fsync(ready)
+        confirm_snapshot()
         try:
             data[offset:offset + 9] = b"completed"
             data.flush()
             os.fsync(ready)
-            if changed():
-                raise TransactionError("Изменились метаданные JPEG при завершении транзакции.")
         except (Exception, KeyboardInterrupt):
             data[offset:offset + 9] = b"verifying"
             data.flush()
@@ -446,6 +447,7 @@ def _rollback_after_failure(
 ) -> Exception | None:
     if journal["status"] == "prepared" and not journal_path.exists():
         return None
+    journal["error"] = str(error)
     try:
         _rollback_transaction(
             folder,
@@ -454,10 +456,7 @@ def _rollback_after_failure(
             _journal_entries(folder, journal),
             str(journal.get("status", "prepared")),
         )
-        journal["error"] = str(error)
-        atomic_write_json(journal_path, journal)
     except Exception as rollback_error:
-        journal["error"] = str(error)
         journal["rollback_error"] = str(rollback_error)
         _write_journal_best_effort(journal_path, journal)
         return rollback_error
@@ -976,6 +975,8 @@ def _rollback_transaction(
     journal: dict[str, Any],
     entries: list[dict[str, Any]],
     phase: str,
+    *,
+    recovered: bool = False,
 ) -> None:
     """Идемпотентно откатывает транзакцию с устойчивой границей двух фаз."""
     _validate_rollback_phase(phase)
@@ -988,15 +989,45 @@ def _rollback_transaction(
     _remove_completion_stage(journal_path, journal)
     _remove_unfinished_undo(folder, journal_path, journal)
     _check_temporary_files(folder, journal["transaction_id"], set())
-    _set_status(journal_path, journal, "rolled_back")
+    result = dict(journal)
+    if recovered:
+        result["recovered"] = True
+    if os.name == "nt":
+        atomic_write_json(journal_path, result, publish=_publish_rollback)
+        result["status"] = "rolled_back"
+    else:
+        _set_status(journal_path, result, "rolled_back")
+    journal.update(result)
+
+
+def _journal_stages(path: Path) -> list[Path]:
+    pattern = re.compile(rf"\.{re.escape(path.name)}\.[a-z0-9_]+\.tmp", re.IGNORECASE | re.ASCII)
+    return [p for p in path.parent.iterdir() if pattern.fullmatch(p.name)]
+
+
+def _publish_rollback(temporary: Path, path: Path) -> None:
+    """Остановка до проверки остатков оставляет читаемую фазу восстановления."""
+    with pending_journal(temporary) as descriptor:
+        os.replace(temporary, path)
+        with mmap.mmap(descriptor, 0) as data:
+            pending = b'"rollback_sources"'
+            prefix = b'\n  "status": '
+            offset = data.find(prefix) + len(prefix)
+            if data[offset:offset + len(pending)] != pending:
+                raise TransactionError("Неверная фаза подтверждения отката.")
+            if _journal_stages(path):
+                raise TransactionError("Повторно занято имя временного журнала.")
+            # Пробелы после значения допустимы в JSON и сохраняют смещения остальных полей.
+            data[offset:offset + len(pending)] = b'"rolled_back"'.ljust(len(pending))
+            data.flush()
+            os.fsync(descriptor)
 
 
 def _remove_completion_stage(path: Path, journal: dict[str, Any]) -> None:
     """Чужое, изменённое или незарегистрированное содержимое не удаляем."""
     stage = journal.get("completion_stage")
-    pattern = re.compile(rf"\.{re.escape(path.name)}\.[a-z0-9_]+\.tmp", re.IGNORECASE | re.ASCII)
     try:
-        leftovers = [p for p in path.parent.iterdir() if pattern.fullmatch(p.name)]
+        leftovers = _journal_stages(path)
         if not leftovers:
             return
         if not isinstance(stage, dict) or [p.name for p in leftovers] != [stage.get("name")]:

@@ -102,6 +102,10 @@
    отсчёт в контейнере начинается на отметке 10 с, видеоряд длится 2 с, выбранная дорожка начинается на отметке
    11 с и длится 3 с. Ожидаемая длительность равна `max(2, 11 + 3 − 10) = 4` с. Длительность контейнера 60 с
    с учётом отброшенной дорожки на расчёт не влияет.
+   В [test_video_validation.py](../../../tests/test_video_validation.py) тест
+   `test_mixed_audio_diagnostics_control_attempts_and_publication` меняет порядок сообщений и отделяет их
+   8200 символами. Вместе с несовместимостью `Stream ended 120 ms early` останавливает выбор,
+   а `Read 3 packets successfully, 0 read errors` допускает вторую пробу. Отдельная ошибка отменяет публикацию.
    Пример охватывает [формат оригинала](../../specs/video-rebuild/spec.md#requirement-vid-001-исходное-время-и-число-кадров),
    [выбор звука](../../specs/video-rebuild/spec.md#requirement-vid-005-аудио-без-перекодирования),
    [исправление AAC](../../specs/video-rebuild/spec.md#requirement-vid-006-исправление-временных-меток-aac),
@@ -215,14 +219,24 @@
     Обе части прежнего плана сохраняются. В [test_renamer.py](../../../tests/test_renamer.py)
     `test_plan_still_current_after_hashing` меняет состав каталога, время изменения JPEG, путь в раннем
     журнале или последнее поколение. Проверяются просмотр и применение сортировки и отмены.
-    Условия задают [ANA-005](../../specs/frame-analysis/spec.md) и [REN-002](../../specs/rename-transactions/spec.md).
+    В [test_history_integrity.py](../../../tests/test_history_integrity.py)
+    `test_history_directory_during_strict_check` заменяет каталог истории и возвращает его на место.
+    В `test_history_directory_during_web_copy` подмена во время копирования останавливает сборку.
+    Копия удалена, а повтор при неизменной истории даёт MP4.
+    Условия задают [ANA-005](../../specs/frame-analysis/spec.md), [REN-002](../../specs/rename-transactions/spec.md)
+    и [WEB-002](../../specs/local-web-workflow/spec.md).
 
 22. **Остановка до подтверждения результата.**
     В [test_transaction_cleanup.py](../../../tests/test_transaction_cleanup.py) тест
     `test_recover_unconfirmed_commit_after_restart` прерывает дочерний процесс или имитирует отказ записи.
-    После освобождения файлов журнал имеет статус `verifying`. Восстановление возвращает исходные имена
-    и содержимое, сохраняет прежние обратные планы и меняет статус на `rolled_back`.
-    Повторное восстановление отклоняется по [REN-003, REN-004 и REN-006](../../specs/rename-transactions/spec.md).
+    При остановке до последней сверки, в том числе после сброса журнала на диск, сохраняется `verifying`.
+    Восстановление возвращает исходные имена и содержимое, сохраняет прежние обратные планы
+    и меняет статус на `rolled_back`. Повторное восстановление отклоняется. Если процесс остановлен
+    после подтверждения, строгий просмотр принимает обратную пару. После отмены для новой сортировки нужен анализ.
+    Тесты `test_reused_checkpoint_name` и `test_late_reuse_before_rollback_confirmation` проверяют сохранность
+    чужого файла на месте временного журнала. В `test_stop_after_installing_rollback_record` процесс
+    остановлен до проверки остатков. После освобождения имени восстановление завершается.
+    Условия задают [REN-003…006](../../specs/rename-transactions/spec.md).
 
 23. **Расширенный путь и перенаправление запроса готовности.**
     В [test_web_history_paths.py](../../../tests/test_web_history_paths.py) тест

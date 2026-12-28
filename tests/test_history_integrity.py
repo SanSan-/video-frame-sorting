@@ -199,3 +199,100 @@ def test_modified_earlier_record_invalidates_sort_check(
     atomic_write_json(first.journal_path, data)
     assert _files(folder) == before
     preview_rename(folder, plan.csv_path)
+
+
+def _swap_history(journal: Path) -> None:
+    state = journal.parent
+    saved = state.with_name("saved")
+    incoming = state.with_name("incoming")
+    data = read_artifact_json(journal)
+    atomic_write_json(incoming / journal.name, {**data, "undo_plan_id": "other"})
+    state.rename(saved)
+    incoming.rename(state)
+    try:
+        assert read_artifact_json(journal)["undo_plan_id"] == "other"
+    finally:
+        state.rename(incoming)
+        saved.rename(state)
+        (incoming / journal.name).unlink()
+        incoming.rmdir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Наблюдение за каталогом в Windows")
+@pytest.mark.parametrize("kind", ["first", "sort", "undo", "neighbor"])
+@pytest.mark.parametrize("action", [preview_rename, apply_rename])
+def test_history_directory_during_strict_check(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, kind: str, action,
+) -> None:
+    from frame_sorter import renamer
+
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    if kind != "first":
+        first = apply_rename(folder, plan)
+        plan = first.undo_csv_path if kind == "undo" else analyze_folder(folder).csv_path
+    preview_rename(folder, plan)
+    before = _files(folder)
+    hashes = renamer.protected_frame_hashes
+    observed = []
+
+    def intercept(sequence):
+        result = hashes(sequence)
+        observed.append(sequence.folder)
+        if kind in ("sort", "undo"):
+            _swap_history(first.journal_path)
+        else:
+            path = folder / ("neighbor" if kind == "neighbor" else STATE_DIRECTORY_NAME)
+            path.mkdir()
+            path.rmdir()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "protected_frame_hashes", intercept)
+        if kind == "neighbor":
+            action(folder, plan)
+            assert observed == [folder]
+            return
+        with pytest.raises(ValidationError, match="история"):
+            action(folder, plan)
+    assert observed == [folder]
+    assert _files(folder) == before
+    action(folder, plan)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Наблюдение за каталогом в Windows")
+def test_history_directory_during_web_copy(frame_directory: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    import subprocess
+
+    from frame_sorter import service
+    from tests.test_web_app import _web_action
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Требуются FFmpeg и ffprobe.")
+    folder = frame_directory
+    original = folder.with_suffix(".mp4")
+    output = folder.with_name(folder.name + "_sorted.mp4")
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "testsrc2=size=96x64:rate=25:duration=0.48", "-an", "-c:v", "libx264", original,
+    ], check=True, timeout=15)
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    before = _files(folder)
+    copies = []
+    copy = service.shutil.copyfileobj
+
+    def swap(source, target):
+        copy(source, target)
+        if not copies:
+            copies.append(Path(target.name).parent)
+            _swap_history(first.journal_path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.shutil, "copyfileobj", swap)
+        assert _web_action(folder, "rebuild") == "failed"
+    assert copies and not copies[0].exists()
+    assert not output.exists()
+    assert _files(folder) == before
+    assert _web_action(folder, "rebuild") == "completed"
+    assert output.stat().st_size > 0

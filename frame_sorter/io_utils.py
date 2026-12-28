@@ -84,9 +84,12 @@ def _history_snapshot(folder: Path) -> tuple[TransactionRevision | None, frozens
 
 def confirm_history(sequence: FrameSequence) -> None:
     """Сверяет историю перед переносом подготовленного журнала в рабочее имя."""
-    with watch_directory(sequence.folder / STATE_DIRECTORY_NAME) as changed:
+    with (
+        watch_jpegs(sequence.folder, include_history=True) as changed,
+        watch_directory(sequence.folder / STATE_DIRECTORY_NAME) as history_changed,
+    ):
         _, history = _history_snapshot(sequence.folder)
-        if history != sequence.history or changed():
+        if history != sequence.history or changed() or history_changed():
             raise ValidationError("История переименований изменилась до начала транзакции.")
 
 
@@ -188,10 +191,15 @@ def _frame_entry(index: int, path: Path) -> FrameEntry:
 
 
 @contextmanager
-def watch_jpegs(folder: Path) -> Iterator[Callable[[], bool]]:
-    """Отделяет изменения JPEG от штатных записей журнала, списка кадров и MP4."""
+def watch_jpegs(folder: Path, *, include_history: bool = False) -> Iterator[Callable[[], bool]]:
+    """В строгом режиме отслеживает также имя каталога истории у его родителя."""
     with watch_files(folder, lambda name: Path(name).suffix.casefold() in SUPPORTED_EXTENSIONS) as changed:
-        yield changed
+        if include_history:
+            # Запись временного журнала может менять время каталога без смены имени.
+            with watch_files(folder, lambda name: name.casefold() == STATE_DIRECTORY_NAME, names_only=True) as moved:
+                yield lambda: changed() or moved()
+        else:
+            yield changed
 
 
 @contextmanager
@@ -349,6 +357,19 @@ def _write_text(descriptor: int, text: str) -> None:
         os.fsync(descriptor)
 
 
+def _remove_owned_temporary(path: Path, owner: os.stat_result | None) -> None:
+    """Имя после замены мог занять другой файл. Проверяем открытый объект."""
+    if owner is None:
+        return
+    with suppress(OSError):
+        if os.name == "nt":
+            with windows_file(path, delete=True) as descriptor:
+                if os.path.samestat(os.fstat(descriptor), owner):
+                    mark_for_deletion(descriptor)
+        elif os.path.samestat(path.lstat(), owner):
+            path.unlink()
+
+
 def atomic_write_text(
     path: Path, text: str, *,
     on_stage: Callable[[Path, Path, int], None] | None = None,
@@ -377,8 +398,10 @@ def atomic_write_text(
 
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
+    owner = None
     try:
         try:
+            owner = os.fstat(descriptor)
             _write_text(descriptor, text)
         finally:
             os.close(descriptor)
@@ -386,8 +409,7 @@ def atomic_write_text(
             before_replace()
         (publish or os.replace)(temporary, path)
     except (Exception, KeyboardInterrupt):
-        with suppress(OSError):
-            temporary.unlink(missing_ok=True)
+        _remove_owned_temporary(temporary, owner)
         raise
 
 

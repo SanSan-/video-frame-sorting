@@ -6,12 +6,13 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from frame_sorter import io_utils, renamer, windows_files
-from frame_sorter.exceptions import TransactionError
+from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.service import analyze_folder, apply_rename, preview_rename, recover_transaction
 from tests.conftest import content_hashes
 
@@ -569,7 +570,7 @@ def test_conflict_journal_failure_keeps_stage(
 
 
 @pytest.mark.parametrize("operation", ["sort", "undo", "no_moves"])
-@pytest.mark.parametrize("failure", ["crash", "disk"])
+@pytest.mark.parametrize("failure", ["crash", "disk", "flush", "flush_explicit", "confirmed"])
 def test_recover_unconfirmed_commit_after_restart(
     frame_directory: Path, operation: str, failure: str,
 ) -> None:
@@ -590,7 +591,7 @@ def test_recover_unconfirmed_commit_after_restart(
     child = """
 import os, sys
 from pathlib import Path
-from frame_sorter import io_utils, service
+from frame_sorter import io_utils, renamer, service
 from frame_sorter.exceptions import TransactionError
 
 folder, plan, frame = map(Path, sys.argv[1:4])
@@ -610,15 +611,41 @@ def interrupt(source, target):
     global phase
     if phase != "prepared" or not target.name.startswith("transaction-"):
         return replace(source, target)
-    info = frame.stat()
-    os.utime(frame, ns=(info.st_atime_ns, info.st_mtime_ns + 100_000_000))
+    change_time()
     replace(source, target)
     if failure == "crash":
         os._exit(71)
     phase = "replaced"
 
-io_utils._write_text = flush
-os.replace = interrupt
+def change_time():
+    info = frame.stat()
+    os.utime(frame, ns=(info.st_atime_ns, info.st_mtime_ns + 100_000_000))
+    assert frame.stat().st_mtime_ns != info.st_mtime_ns
+
+confirm = renamer._confirm_installed_journal
+def at_commit(ready, offset, root, snapshot, changed):
+    sync = os.fsync
+
+    def stop(fd):
+        sync(fd)
+        if fd == ready and failure.startswith("flush"):
+            os._exit(73)
+
+    def observe():
+        result = changed()
+        if failure.startswith("flush"):
+            change_time()
+        return result
+
+    os.fsync = stop
+    confirm(ready, offset, root, snapshot, observe)
+    os._exit(74)
+
+if failure in ("crash", "disk"):
+    io_utils._write_text = flush
+    os.replace = interrupt
+else:
+    renamer._confirm_installed_journal = at_commit
 try:
     service.apply_rename(folder, plan)
 except TransactionError:
@@ -629,15 +656,29 @@ except TransactionError:
         [sys.executable, "-B", "-X", "utf8", "-c", child, folder, plan, changed, failure],
         timeout=30, capture_output=True,
     )
-    assert result.returncode == (71 if failure == "crash" else 72), result.stderr
+    expected = {"crash": 71, "disk": 72, "confirmed": 74}.get(failure, 73)
+    assert result.returncode == expected, result.stderr
     journal, = set(io_utils.transaction_journals(folder)) - previous
+    if failure == "confirmed":
+        record = _read(journal)
+        assert record["status"] == "completed"
+        preview_rename(folder, record["undo_csv_path"])
+        if operation == "undo":
+            restored = content_hashes(folder)
+            with pytest.raises(ValidationError, match="новый анализ"):
+                apply_rename(folder, record["undo_csv_path"])
+            assert content_hashes(folder) == restored
+        else:
+            apply_rename(folder, record["undo_csv_path"])
+            assert content_hashes(folder) == before
+        return
     assert _read(journal)["status"] == "verifying"
     assert not any(inspect_folder_artifacts(folder)["actions"].values())
     with pytest.raises(TransactionError, match="незавершённая"):
         analyze_folder(folder)
     with pytest.raises(TransactionError, match="незавершённая"):
         apply_rename(folder, plan)
-    assert recover_transaction(folder, journal if failure == "disk" else None) == journal
+    assert recover_transaction(folder, journal if failure in ("disk", "flush_explicit") else None) == journal
     assert _read(journal)["status"] == "rolled_back"
     with pytest.raises(TransactionError, match="уже завершена"):
         recover_transaction(folder, journal)
@@ -805,3 +846,141 @@ def test_reused_stage_name_on_publication_failure(
     assert _read(_journal(folder))["status"] == "rolled_back"
     assert not list(folder.rglob("*.tmp"))
     preview_rename(folder, plan)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Промежуточная запись журнала Windows")
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_reused_checkpoint_name(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, failure: type[BaseException],
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    foreign = []
+
+    @contextmanager
+    def interrupt(temporary):
+        with windows_files.pending_journal(temporary):
+            yield
+        if not foreign:
+            assert not temporary.exists()
+            temporary.write_bytes(b"other")
+            foreign.append(temporary)
+            raise failure()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "pending_journal", interrupt)
+        with pytest.raises(KeyboardInterrupt if failure is KeyboardInterrupt else TransactionError):
+            apply_rename(folder, plan)
+    reused, = foreign
+    _check_reused_journal(folder, reused, plan, before)
+
+
+def _check_reused_journal(folder: Path, reused: Path, plan: Path, before: dict) -> None:
+    assert reused.read_bytes() == b"other"
+    assert content_hashes(folder) == before
+    journal = _journal(folder)
+    for selected in (journal, None):
+        assert _read(journal)["status"] == "rollback_sources"
+        with pytest.raises(TransactionError):
+            analyze_folder(folder)
+        with pytest.raises(TransactionError):
+            recover_transaction(folder, selected)
+        assert reused.read_bytes() == b"other"
+    reused.rename(reused.with_suffix(".saved"))
+    recover_transaction(folder)
+    assert _read(journal)["status"] == "rolled_back"
+    assert not list(folder.rglob("*.tmp"))
+    preview_rename(folder, plan)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Завершение отката в Windows")
+@pytest.mark.parametrize("entry", ["rollback", "auto", "explicit"])
+@pytest.mark.parametrize("when", ["cleanup", "writing", "install"])
+def test_late_reuse_before_rollback_confirmation(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, entry: str, when: str,
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    publish = renamer.publish_verified_journal
+    cleanup = renamer._remove_unfinished_undo
+    write = io_utils._write_text
+    names = []
+    replace = os.replace
+    confirming = False
+
+    def install(source, target):
+        replace(source, target)
+        if confirming and when == "install":
+            names[0].write_bytes(b"other")
+
+    def stop(fd, target):
+        temporary, = target.parent.glob("*.tmp")
+        names.append(temporary)
+        publish(fd, target)
+        if entry != "rollback":
+            temporary.write_bytes(b"blocked")
+        raise OSError("Отказ после установки")
+
+    def occupy(*args):
+        nonlocal confirming
+        cleanup(*args)
+        confirming = True
+        if when == "cleanup":
+            names[0].write_bytes(b"other")
+
+    def interrupt(fd, text):
+        write(fd, text)
+        if confirming and when == "writing":
+            names[0].write_bytes(b"other")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", install)
+        patch.setattr(renamer, "publish_verified_journal", stop)
+        patch.setattr(renamer, "_remove_unfinished_undo", occupy)
+        patch.setattr(io_utils, "_write_text", interrupt)
+        with pytest.raises(TransactionError):
+            apply_rename(folder, plan)
+        if entry != "rollback":
+            assert names[0].read_bytes() == b"blocked"
+            names[0].unlink()
+            selected = _journal(folder) if entry == "explicit" else None
+            with pytest.raises(TransactionError):
+                recover_transaction(folder, selected)
+    _check_reused_journal(folder, names[0], plan, before)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Остановка при подтверждении отката в Windows")
+def test_stop_after_installing_rollback_record(frame_directory: Path) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    child = """
+import os, sys
+from frame_sorter import renamer, service
+cleanup, replace = renamer._remove_unfinished_undo, os.replace
+
+def fail(*args):
+    raise OSError("Прервано до фиксации")
+
+def on_cleanup(*args):
+    cleanup(*args)
+    os.replace = stop
+
+def stop(source, target):
+    replace(source, target)
+    source.write_bytes(b"other")
+    os._exit(75)
+
+renamer._remove_unfinished_undo = on_cleanup
+renamer._complete_verified = fail
+service.apply_rename(*sys.argv[1:])
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", child, folder, plan],
+        timeout=30, capture_output=True,
+    )
+    assert result.returncode == 75, result.stderr
+    reused, = _journal(folder).parent.glob("*.tmp")
+    _check_reused_journal(folder, reused, plan, before)

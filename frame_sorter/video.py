@@ -661,6 +661,7 @@ _READ_ERROR = re.compile(
 _STREAM_SUBJECT = re.compile(r"\b(?:file|track|stream)\b", re.IGNORECASE | re.ASCII)
 _SHORT_INPUT = re.compile(
     r"\b(?:premature(?:ly)?|truncated|interrupted|too (?:early|soon|short)|"
+    r"\d+(?:\s*[a-zµμ]+)?\s+(?:early|short)|"
     r"(?:earlier|sooner|shorter) than|short of|before(?: reaching)?(?: the| its)? (?:expected|end))\b",
     re.IGNORECASE | re.ASCII,
 )
@@ -688,7 +689,11 @@ _READ_SUMMARY = re.compile(
 )
 _READ_COUNTER = re.compile(rf"{_QUANTITY}|\d+ seeks?", re.IGNORECASE | re.ASCII)
 _DECODE_SUMMARY = re.compile(
-    r"\d+ frames? decoded(?: \(\d+ samples?\))?|0 (?:decoding )?errors?",
+    r"\d+ frames? decoded(?: \(\d+ samples?\))?",
+    re.IGNORECASE | re.ASCII,
+)
+_NO_ERRORS = re.compile(
+    r"0+ (?:(?:decoding|read|reading) )?errors?",
     re.IGNORECASE | re.ASCII,
 )
 _INPUT_FILE_LABEL = re.compile(r"input file #\d+ \(<path>\):", re.IGNORECASE | re.ASCII)
@@ -720,6 +725,10 @@ def _independent_failure(stderr: str, start: int, end: int) -> bool:
     return False
 
 
+def _summary_field(field: str) -> bool:
+    return any(pattern.fullmatch(field) for pattern in (_READ_SUMMARY, _DECODE_SUMMARY, _NO_ERRORS))
+
+
 def _is_read_report(line: str) -> bool:
     """Принимает только целую сводку без ошибок, включая счётчики кадров и сэмплов."""
     report = _REPORT_PREFIX.sub("", line.strip(), count=1)
@@ -727,14 +736,11 @@ def _is_read_report(line: str) -> bool:
         return True
     # Положение признака успеха и общего количества не меняет смысл отчёта.
     # Любые другие слова, включая отрицание и ошибки, остаются для полной проверки.
-    report = _REPORT_MODIFIER.sub(" ", report)
-    fields = [" ".join(field.split()) for field in re.split(r"[,;]", report.rstrip(".;"))]
-    if not (_READ_SUMMARY.fullmatch(fields[0]) or _DECODE_SUMMARY.fullmatch(fields[0])):
-        return False
-    return all(
-        _READ_COUNTER.fullmatch(field) or _DECODE_SUMMARY.fullmatch(field)
-        or _READ_SUMMARY.fullmatch(field)
-        for field in fields[1:]
+    report = " ".join(_REPORT_MODIFIER.sub(" ", report).split())
+    report = report.replace(" )", ")").replace("( ", "(")
+    fields = [field.strip() for field in re.split(r"[,;]", report.rstrip(".;"))]
+    return _summary_field(fields[0]) and all(
+        _READ_COUNTER.fullmatch(field) or _summary_field(field) for field in fields[1:]
     )
 
 

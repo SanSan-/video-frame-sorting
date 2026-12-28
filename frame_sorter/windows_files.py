@@ -47,7 +47,9 @@ def _changed_names(data: bytes) -> Iterator[str]:
 
 
 @contextmanager
-def watch_files(folder: Path, matches: Callable[[str], bool]) -> Iterator[Callable[[], bool]]:
+def watch_files(
+    folder: Path, matches: Callable[[str], bool], *, names_only: bool = False,
+) -> Iterator[Callable[[], bool]]:
     """Замечает краткие изменения нужных файлов независимо от записи служебных соседей."""
     if os.name != "nt":
         yield lambda: False
@@ -81,9 +83,9 @@ def watch_files(folder: Path, matches: Callable[[str], bool]) -> Iterator[Callab
 
     def start() -> None:
         ctypes.memset(ctypes.byref(pending), 0, ctypes.sizeof(pending))
-        names_attributes_size_time = 0x01 | 0x04 | 0x08 | 0x10
+        filters = 0x01 | 0x02 if names_only else 0x01 | 0x04 | 0x08 | 0x10
         if not request(
-            handle, data, len(data), False, names_attributes_size_time, None, ctypes.byref(pending), None,
+            handle, data, len(data), False, filters, None, ctypes.byref(pending), None,
         ):
             raise ctypes.WinError(ctypes.get_last_error())
 
@@ -110,18 +112,16 @@ def watch_files(folder: Path, matches: Callable[[str], bool]) -> Iterator[Callab
 
 
 @contextmanager
-def pending_journal(path: Path) -> Iterator[None]:
+def pending_journal(path: Path) -> Iterator[int]:
     """При переносе журнала разрешает смену имени, удерживая запрет чтения до проверки."""
     import _winapi
 
     share_delete = 4
     handle = _winapi.CreateFile(
-        str(path), _winapi.GENERIC_READ, share_delete, 0, _winapi.OPEN_EXISTING, 0, 0,
+        str(path), _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, share_delete, 0, _winapi.OPEN_EXISTING, 0, 0,
     )
-    try:
-        yield
-    finally:
-        _winapi.CloseHandle(handle)
+    with _descriptor(handle, os.O_RDWR) as descriptor:
+        yield descriptor
 
 
 def publish_verified_journal(descriptor: int, target: Path) -> None:
@@ -182,12 +182,18 @@ def windows_file(
     path: Path, *, writable: bool = False, delete: bool = False, exclusive_create: bool = False,
 ) -> Iterator[int]:
     """Открывает защищённый файл с доступом через файловый дескриптор Python."""
+    handle = _open_handle(path, writable=writable, delete=delete, exclusive_create=exclusive_create)
+    with _descriptor(handle, os.O_RDWR if exclusive_create else os.O_RDONLY) as descriptor:
+        yield descriptor
+
+
+@contextmanager
+def _descriptor(handle: int, mode: int) -> Iterator[int]:
     import _winapi
     import msvcrt
 
-    handle = _open_handle(path, writable=writable, delete=delete, exclusive_create=exclusive_create)
     try:
-        descriptor = msvcrt.open_osfhandle(handle, os.O_RDWR if exclusive_create else os.O_RDONLY)
+        descriptor = msvcrt.open_osfhandle(handle, mode)
     except OSError:
         _winapi.CloseHandle(handle)
         raise
