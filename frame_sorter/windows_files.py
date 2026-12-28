@@ -1,6 +1,7 @@
 """Защита файлов Windows до проверки и удаления по дескриптору."""
 
 import os
+import struct
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
@@ -34,6 +35,80 @@ def watch_directory(folder: Path) -> Iterator[Callable[[], bool]]:
         close(handle)
 
 
+def _changed_names(data: bytes) -> Iterator[str]:
+    """Читает цепочку FILE_NOTIFY_INFORMATION, длины имён указаны в байтах."""
+    start = 0
+    while True:
+        following, _, size = struct.unpack_from("<III", data, start)
+        yield data[start + 12:start + 12 + size].decode("utf-16-le", "surrogatepass")
+        if not following:
+            return
+        start += following
+
+
+@contextmanager
+def watch_files(folder: Path, matches: Callable[[str], bool]) -> Iterator[Callable[[], bool]]:
+    """Замечает краткие изменения нужных файлов независимо от записи служебных соседей."""
+    if os.name != "nt":
+        yield lambda: False
+        return
+
+    import _winapi
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("internal", ctypes.c_size_t), ("high", ctypes.c_size_t),
+            ("offset", wt.DWORD), ("offset_high", wt.DWORD), ("event", wt.HANDLE),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    request = kernel.ReadDirectoryChangesW
+    request.argtypes = (wt.HANDLE, wt.LPVOID, wt.DWORD, wt.BOOL, wt.DWORD, wt.LPDWORD, wt.LPVOID, wt.LPVOID)
+    result = kernel.GetOverlappedResult
+    result.argtypes = (wt.HANDLE, wt.LPVOID, wt.LPDWORD, wt.BOOL)
+    cancel = kernel.CancelIoEx
+    cancel.argtypes = (wt.HANDLE, wt.LPVOID)
+    # Буфер остаётся привязан к дескриптору каталога и между чтениями.
+    data = ctypes.create_string_buffer(64 * 1024)
+    pending = Overlapped()
+    size = wt.DWORD()
+    list_directory, share_all = 1, 7
+    backup_semantics, overlapped = 0x02000000, 0x40000000
+    flags = backup_semantics | overlapped
+    handle = _winapi.CreateFile(str(folder), list_directory, share_all, 0, _winapi.OPEN_EXISTING, flags, 0)
+
+    def start() -> None:
+        ctypes.memset(ctypes.byref(pending), 0, ctypes.sizeof(pending))
+        names_attributes_size_time = 0x01 | 0x04 | 0x08 | 0x10
+        if not request(
+            handle, data, len(data), False, names_attributes_size_time, None, ctypes.byref(pending), None,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def changed() -> bool:
+        while _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0:
+            if not result(handle, ctypes.byref(pending), ctypes.byref(size), True):
+                raise ctypes.WinError(ctypes.get_last_error())
+            # При переполнении буфера неизменность уже нельзя подтвердить.
+            if not size.value or any(map(matches, _changed_names(data[:size.value]))):
+                return True
+            start()
+        return False
+
+    try:
+        start()
+        try:
+            yield changed
+        finally:
+            # Закрываем запрос до освобождения памяти, даже при отказе вызывающей операции.
+            cancel(handle, ctypes.byref(pending))
+            result(handle, ctypes.byref(pending), ctypes.byref(size), True)
+    finally:
+        _winapi.CloseHandle(handle)
+
+
 @contextmanager
 def pending_journal(path: Path) -> Iterator[None]:
     """При переносе журнала разрешает смену имени, удерживая запрет чтения до проверки."""
@@ -50,7 +125,7 @@ def pending_journal(path: Path) -> Iterator[None]:
 
 
 def publish_verified_journal(descriptor: int, target: Path) -> None:
-    """Атомарно устанавливает готовый журнал вместо защищённой записи проверки."""
+    """Устанавливает журнал под исключительным доступом до подтверждения статуса."""
     import ctypes
     from ctypes import wintypes
 
@@ -71,7 +146,9 @@ def publish_verified_journal(descriptor: int, target: Path) -> None:
     _set_file_info(descriptor, 22, info)
 
 
-def _open_handle(path: Path, *, writable: bool = False, delete: bool = False) -> int:
+def _open_handle(
+    path: Path, *, writable: bool = False, delete: bool = False, exclusive_create: bool = False,
+) -> int:
     """Открывает саму запись без перехода по ссылке и исключает её подмену."""
     import _winapi
 
@@ -80,9 +157,12 @@ def _open_handle(path: Path, *, writable: bool = False, delete: bool = False) ->
     delete_access = 0x00010000
     open_reparse_point = 0x00200000
     access = _winapi.GENERIC_READ | (delete_access if delete else 0)
-    return _winapi.CreateFile(
-        str(path), access, sharing, 0, _winapi.OPEN_EXISTING, open_reparse_point, 0,
-    )
+    mode = _winapi.OPEN_EXISTING
+    if exclusive_create:
+        sharing = 0
+        mode = 1  # CREATE_NEW исключает открытие занятого имени.
+        access |= _winapi.GENERIC_WRITE
+    return _winapi.CreateFile(str(path), access, sharing, 0, mode, open_reparse_point, 0)
 
 
 @contextmanager
@@ -98,14 +178,16 @@ def read_lock(path: Path) -> Iterator[None]:
 
 
 @contextmanager
-def windows_file(path: Path, *, writable: bool = False, delete: bool = False) -> Iterator[int]:
+def windows_file(
+    path: Path, *, writable: bool = False, delete: bool = False, exclusive_create: bool = False,
+) -> Iterator[int]:
     """Открывает защищённый файл с доступом через файловый дескриптор Python."""
     import _winapi
     import msvcrt
 
-    handle = _open_handle(path, writable=writable, delete=delete)
+    handle = _open_handle(path, writable=writable, delete=delete, exclusive_create=exclusive_create)
     try:
-        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDWR if exclusive_create else os.O_RDONLY)
     except OSError:
         _winapi.CloseHandle(handle)
         raise

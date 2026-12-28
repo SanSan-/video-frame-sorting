@@ -169,3 +169,33 @@ def test_new_sort_after_moved_legacy_undo(frame_directory: Path, legacy: bool) -
     assert actions["undo"] and actions["rebuild"]
     preview_rename(folder, latest.undo_csv_path)
     apply_rename(folder, latest.undo_csv_path)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("apply", [False, True])
+def test_modified_earlier_record_invalidates_sort_check(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, apply: bool, restore: bool,
+) -> None:
+    from frame_sorter import renamer
+
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    apply_rename(folder, first.undo_csv_path)
+    plan = analyze_folder(folder)
+    before = _files(folder)
+    data = read_artifact_json(first.journal_path)
+    original = renamer._check_sort_identity
+
+    def replace_record(*args):
+        original(*args)
+        atomic_write_json(first.journal_path, {**data, "undo_plan_id": "changed"})
+        if restore:
+            atomic_write_json(first.journal_path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "_check_sort_identity", replace_record)
+        with pytest.raises(ValidationError, match="история"):
+            (apply_rename if apply else preview_rename)(folder, plan.csv_path)
+    atomic_write_json(first.journal_path, data)
+    assert _files(folder) == before
+    preview_rename(folder, plan.csv_path)

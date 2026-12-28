@@ -190,3 +190,78 @@ def test_after_undo_plan_must_confirm_new_analysis(frame_directory: Path, damage
     assert state["actions"] == {"analyze": True, "rename": False, "undo": False, "rebuild": False}
     assert _web_action(folder, "rename") == "failed"
     assert _transaction_files(folder) == before
+
+
+@pytest.mark.parametrize("action", ["preview", "apply", "script", "undo", "rebuild"])
+@pytest.mark.parametrize(("field", "value"), [("kind", "undo"), ("undo_plan_id", "other")])
+def test_history_replaced_during_strict_check(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, action: str, field: str, value: str,
+) -> None:
+    import rename_frames
+    from frame_sorter import renamer, service
+
+    folder = frame_directory
+    result = apply_rename(folder, analyze_folder(folder).csv_path)
+    journal = result.journal_path
+    original = json.loads(journal.read_text(encoding="utf-8"))
+    before = _transaction_files(folder)
+    calls = []
+    kind = renamer.transaction_kind
+    encoded = []
+
+    def replace_record(*args, **kwargs):
+        if kwargs.get("verified_metadata"):
+            calls.append(True)
+            if len(calls) == (2 if action == "undo" else 1):
+                atomic_write_json(journal, {**original, field: value})
+        return kind(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "transaction_kind", replace_record)
+        patch.setattr(service, "rebuild_sequence", lambda *args: encoded.append(args))
+        patch.setattr(cli, "setup_logging", lambda: logging.getLogger("history"))
+        args = ["--folder", str(folder), "--csv", str(result.undo_csv_path)]
+        if action == "script":
+            assert rename_frames.main([*args, "--apply"]) == 1
+        elif action in ("preview", "apply"):
+            assert cli.main([action, *args]) == 1
+        else:
+            assert _web_action(folder, action) == "failed"
+
+    assert calls and not encoded
+    assert json.loads(journal.read_text(encoding="utf-8")) == {**original, field: value}
+    atomic_write_json(journal, original)
+    assert before == _transaction_files(folder)
+    assert not folder.with_name(folder.name + "_sorted.mp4").exists()
+    preview_rename(folder, result.undo_csv_path)
+    assert _web_action(folder, "undo") == "completed"
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_history_changed_during_copy_validation(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, restore: bool,
+) -> None:
+    from frame_sorter import service
+
+    folder = frame_directory
+    renamed = apply_rename(folder, analyze_folder(folder).csv_path)
+    record = json.loads(renamed.journal_path.read_text(encoding="utf-8"))
+    copies = []
+    hash_file = service.file_sha256
+
+    def change_on_first_hash(path):
+        if not copies:
+            copies.append(path.parent)
+            atomic_write_json(renamed.journal_path, {**record, "kind": "undo"})
+            if restore:
+                atomic_write_json(renamed.journal_path, record)
+        return hash_file(path)
+
+    monkeypatch.setattr(service, "file_sha256", change_on_first_hash)
+    monkeypatch.setattr(service, "rebuild_sequence", lambda *args: pytest.fail("Запущен кодировщик"))
+    expected = PlanExpectation("undo", renamed.transaction_id)
+    with pytest.raises(ValidationError, match="история"):
+        rebuild_sorted_video(
+            folder, None, None, undo_csv=renamed.undo_csv_path, expected=expected, emit_event=lambda event: None,
+        )
+    assert len(copies) == 1 and not copies[0].exists()

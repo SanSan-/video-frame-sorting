@@ -20,7 +20,7 @@ from PIL import Image
 
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.models import FrameEntry, FrameSequence
-from frame_sorter.windows_files import read_lock, watch_directory
+from frame_sorter.windows_files import mark_for_deletion, read_lock, watch_directory, watch_files, windows_file
 
 FRAME_NAME_RE = re.compile(
     r"^(?P<prefix>.+_)(?P<index>\d+)(?P<extension>\.jpe?g)$",
@@ -57,11 +57,7 @@ class TransactionRevision:
 def validate_frames_directory(folder: str | Path) -> FrameSequence:
     """Проверяет один каталог и задаёт естественный исходный порядок JPEG."""
     root = _resolve_frames_root(folder)
-    latest = max(
-        (revision for revision, _ in completed_transactions(root)),
-        key=lambda revision: revision.order_key,
-        default=None,
-    )
+    latest, history = _history_snapshot(root)
     frames = _collect_frame_paths(root)
     target_names, naming_mode = _build_target_names([frame.path for frame in frames])
     return FrameSequence(
@@ -71,7 +67,27 @@ def validate_frames_directory(folder: str | Path) -> FrameSequence:
         naming_mode=naming_mode,
         base_transaction_id=latest.transaction_id if latest else None,
         transaction_generation=latest.generation if latest else 0,
+        history=history,
     )
+
+
+def _history_snapshot(folder: Path) -> tuple[TransactionRevision | None, frozenset[tuple[str, int, str]]]:
+    latest = None
+    history = set()
+    for revision, data in completed_transactions(folder):
+        # Смена содержимого не обязана менять идентификатор или номер поколения.
+        history.add((revision.journal_path.name, revision.legacy_mtime_ns, snapshot_digest([data])))
+        if latest is None or revision.order_key > latest.order_key:
+            latest = revision
+    return latest, frozenset(history)
+
+
+def confirm_history(sequence: FrameSequence) -> None:
+    """Сверяет историю перед переносом подготовленного журнала в рабочее имя."""
+    with watch_directory(sequence.folder / STATE_DIRECTORY_NAME) as changed:
+        _, history = _history_snapshot(sequence.folder)
+        if history != sequence.history or changed():
+            raise ValidationError("История переименований изменилась до начала транзакции.")
 
 
 def confirm_sequence(sequence: FrameSequence) -> None:
@@ -169,6 +185,13 @@ def _frame_entry(index: int, path: Path) -> FrameEntry:
     if not stat.S_ISREG(info.st_mode):
         raise ValidationError(f"Ожидался обычный JPEG-файл: {path.name}")
     return FrameEntry(index, path, info.st_size, info.st_mtime_ns, (info.st_dev, info.st_ino))
+
+
+@contextmanager
+def watch_jpegs(folder: Path) -> Iterator[Callable[[], bool]]:
+    """Отделяет изменения JPEG от штатных записей журнала, списка кадров и MP4."""
+    with watch_files(folder, lambda name: Path(name).suffix.casefold() in SUPPORTED_EXTENSIONS) as changed:
+        yield changed
 
 
 @contextmanager
@@ -375,10 +398,20 @@ def atomic_write_json(
     on_publish: Callable[[Path, str], None] | None = None,
     before_replace: Callable[[], None] | None = None,
     publish: Callable[[Path, Path], None] | None = None,
+    publish_locked: Callable[[int, Path, Path], None] | None = None,
 ) -> None:
     """Атомарно записывает читаемый JSON как UTF-8 без BOM."""
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if publish_locked is not None:
+        # Имя может быть занято заново сразу после переноса. Не удаляем по пути.
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        with windows_file(temporary, exclusive_create=True, delete=True) as descriptor:
+            mark_for_deletion(descriptor)
+            _write_text(descriptor, text)
+            publish_locked(descriptor, temporary, path)
+        return
     atomic_write_text(
-        path, json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        path, text,
         on_stage=on_stage, on_prepare=on_prepare, on_publish=on_publish, before_replace=before_replace,
         publish=publish,
     )
@@ -520,6 +553,7 @@ __all__ = [
     "atomic_write_json",
     "atomic_write_text",
     "completed_transactions",
+    "confirm_history",
     "confirm_sequence",
     "protected_frame_hashes",
     "transaction_journals",
@@ -535,4 +569,5 @@ __all__ = [
     "safe_jpeg_name",
     "snapshot_digest",
     "validate_frames_directory",
+    "watch_jpegs",
 ]

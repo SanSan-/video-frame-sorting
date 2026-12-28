@@ -635,6 +635,42 @@ def test_secondary_error_on_header_line_is_not_a_mux_diagnostic(
         ("Premature file end", "ошибка чтения"),
         ("Stream cut short", "ошибка чтения"),
         ("Stream stopped early", "ошибка чтения"),
+        ("Stream ended too early", "ошибка чтения"),
+        ("File ended before expected length", "ошибка чтения"),
+        ("Stream terminated before expected end", "ошибка чтения"),
+        ("[mov @ 123] Stream #0:1 closed too soon", "ошибка чтения"),
+        ("Stream ended sooner than expected", "ошибка чтения"),
+        ("File ends earlier than expected", "ошибка чтения"),
+        ("File ended before reaching the expected size", "ошибка чтения"),
+        ("Stream has ended well before the expected duration", "ошибка чтения"),
+        ("End of stream before expected length", "ошибка чтения"),
+        ("End of stream reached too early", "ошибка чтения"),
+        ("Audio stream is shorter than expected", "ошибка чтения"),
+        ("Stream was truncated", "ошибка чтения"),
+        ("File fell short of its expected size", "ошибка чтения"),
+        ("3 packets were read successfully", None),
+        ("3 packets have been read successfully", None),
+        ("Read 3 packets successfully from input file", None),
+        ("Read 3 packets, 3072 bytes total", None),
+        ("Read a total of 3 packets from input stream #0:1", None),
+        ("1 packet (128 bytes) has been successfully read", None),
+        ("Read 3072 bytes successfully, 3 packets", None),
+        ("3 packets have not been read successfully", "ошибка чтения"),
+        ("Read 3 packets unsuccessfully from input file", "ошибка чтения"),
+        ("Read 3 packets, 3072 bytes total; 1 error", "ошибка чтения"),
+        ("End of stream reached too early; 3 packets read", "ошибка чтения"),
+        ("1 packet was successfully read", None),
+        ("Read 3 packets successfully, 3072 bytes", None),
+        ("Read 3 packets successfully (3 KiB)", None),
+        ("Successfully read 3 packets from stream #0:1", None),
+        ("Statistics: 12892 bytes read, 0 seeks", None),
+        ("[AVIOContext @ 000001b2] Statistics: 100 bytes read, 1 seek", None),
+        ("[AVIOContext @ 0x123] Statistics: 1024 bytes read, 2 seeks; 0 errors", None),
+        ("Statistics: 12892 bytes read, 0 seeks; 1 error", "ошибка чтения"),
+        ("3 packets were read successfully, 1 byte, stream closed too soon", "ошибка чтения"),
+        ("Read 3 packets successfully, 3072 bytes; error reading audio", "ошибка чтения"),
+        ("3 packets were read successfully, stream ended before expected length", "ошибка чтения"),
+        ("Statistics: 1 byte read, 0 seeks, failed to seek", "ошибка чтения"),
         ("Input stream #0:1 (audio): 3 packets read (600 bytes); 3 frames decoded (3072 samples);", None),
         ("Input stream #0:1 (audio): 3 packets read (600 bytes); 3 frames decoded; 1 error", "ошибка чтения"),
         ("Input stream #0:1 (audio): 3 packets read (600 bytes); Error reading", "ошибка чтения"),
@@ -848,3 +884,64 @@ def test_direct_rebuild_rechecks_snapshot_before_encoding(
         renamed.rename(frame)
     os.utime(frame, ns=(info.st_atime_ns, info.st_mtime_ns))
     assert video.rebuild_video(single_frame).frame_count == 1
+
+
+@pytest.mark.parametrize("boundary", ["logging", "launch", "restored"])
+@pytest.mark.parametrize("change", ["new", "time"])
+@pytest.mark.parametrize("cli_entry", [False, True])
+def test_changed_snapshot_at_encoder_start(
+    single_frame: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, change: str, cli_entry: bool,
+) -> None:
+    from frame_sorter import cli, service
+
+    folder = single_frame
+    frame = folder / "0.jpg"
+    extra = folder / "added.jpeg"
+    stamp = frame.stat().st_mtime_ns
+    payload = _probe_payload(["0"], duration="1", last_duration="1", audio=False)
+    commands = _stub_media_tools(monkeypatch, payload, payload)
+    run = subprocess.run
+    changes = []
+
+    def alter():
+        changes.append(change)
+        if change == "new":
+            extra.write_bytes(frame.read_bytes())
+        else:
+            os.utime(frame, ns=(stamp, stamp + 1_000_000_000))
+
+    def log(template, *values, **kwargs):
+        if " -f concat " in template % values:
+            alter()
+
+    def launch(command, **kwargs):
+        encoding = "-bsf:v" in command
+        if encoding:
+            alter()
+        response = run(command, **kwargs)
+        if encoding and boundary == "restored":
+            extra.unlink(missing_ok=True)
+            os.utime(frame, ns=(stamp, stamp))
+        return response
+
+    with monkeypatch.context() as patch:
+        if boundary == "logging":
+            patch.setattr(video.logger, "info", log)
+        else:
+            patch.setattr(subprocess, "run", launch)
+        if cli_entry:
+            patch.setattr(cli, "setup_logging", lambda: video.logger)
+            assert cli.main(["rebuild", "--folder", str(folder)]) == 1
+        else:
+            with pytest.raises(video.VideoRebuildError, match="JPEG"):
+                service.rebuild_video(folder)
+
+    assert changes == [change]
+    assert sum("-bsf:v" in cmd for cmd in commands) == int(boundary != "logging")
+    assert {p.name for p in folder.parent.iterdir()} == {"frames", "frames.mp4"}
+    assert folder.with_suffix(".mp4").read_bytes() == b"source"
+    extra.unlink(missing_ok=True)
+    os.utime(frame, ns=(stamp, stamp))
+    destination = folder / "проверенный.mp4"
+    assert service.rebuild_video(folder, output_video=destination).output_video == destination
+    assert destination.is_file()

@@ -32,6 +32,7 @@ from frame_sorter.io_utils import (
     output_name_occupied,
     resolve_output_name,
     validate_frames_directory,
+    watch_jpegs,
 )
 from frame_sorter.models import FrameSequence
 from frame_sorter.mp4_times import set_track_dates
@@ -236,7 +237,7 @@ def _rebuild_from_source(
     temporary: _TemporaryFile | None = None
     failure: FrameSorterError | None = None
     try:
-        with _protected_inputs(sequence):
+        with _protected_inputs(sequence) as check_inputs:
             manifest, expected_digest = _write_concat_manifest(
                 output.parent,
                 tuple(frame.path for frame in sequence.frames),
@@ -257,7 +258,6 @@ def _rebuild_from_source(
             ):
                 if file_sha256(manifest.path) != expected_digest:
                     raise VideoRebuildError("Список кадров FFmpeg изменился после записи.")
-                confirm_sequence(sequence)
                 _run_ffmpeg(
                     ffmpeg,
                     manifest.path,
@@ -267,6 +267,7 @@ def _rebuild_from_source(
                     source_duration,
                     audio_timestamp_repair,
                     audio_stream_index,
+                    check_inputs,
                 )
         with _publish_video(temporary, output):
             _emit(
@@ -649,11 +650,18 @@ _READ_ERROR = re.compile(
     r"input/output error|i/o error|partial file|moov atom not found|"
     r"corrupt packet|packet corrupt|invalid packet|"
     r"permission denied|no such file or directory|input buffer underrun|"
-    rf"\b{_STREAM_END}\s+(?:prematurely|unexpectedly|abruptly|early)\b|"
+    rf"\b{_STREAM_END}\s+(?:prematurely|unexpectedly|abruptly|early|too (?:early|soon))\b|"
+    rf"\b{_STREAM_END}\s+(?:well\s+)?(?:before|(?:earlier|sooner)\s+than)\b|"
     rf"\b(?:premature|unexpected|abrupt)(?:ly)?\s+(?:(?:stream|file)\s+)?{_STREAM_END}\b|"
     r"\bcut short\b|"
     r"end of file|short read|"
     r"\bEOF\b|read timeout|read timed out|incomplete input",
+    re.IGNORECASE | re.ASCII,
+)
+_STREAM_SUBJECT = re.compile(r"\b(?:file|track|stream)\b", re.IGNORECASE | re.ASCII)
+_SHORT_INPUT = re.compile(
+    r"\b(?:premature(?:ly)?|truncated|interrupted|too (?:early|soon|short)|"
+    r"(?:earlier|sooner|shorter) than|short of|before(?: reaching)?(?: the| its)? (?:expected|end))\b",
     re.IGNORECASE | re.ASCII,
 )
 _INPUT_OPERATION = re.compile(
@@ -662,20 +670,25 @@ _INPUT_OPERATION = re.compile(
     r"seek|seeking|retrieving a packet)\b",
     re.IGNORECASE | re.ASCII,
 )
-_BYTE_COUNT = r"(?: \(\d+ bytes?\))?"
+_SIZE = r"\d+ (?:bytes?|[kmgt]i?b)"
+_BYTE_COUNT = rf"(?: \({_SIZE}\))?"
 _PACKETS = rf"\d+ packets?{_BYTE_COUNT}"
 _REPORT_PREFIX = re.compile(
     r"^(?:\[[\w#/.:,-]+(?: @ [0-9a-fx]+)?\]\s+)?"
-    r"(?:input stream #\d+:\d+(?: \(\w+\))?:\s+|total:\s+)?",
+    r"(?:input stream #\d+:\d+(?: \(\w+\))?:\s+|total:\s+|statistics:\s+)?",
     re.IGNORECASE | re.ASCII,
 )
+_READ_ACTION = r"(?:(?:was|were|(?:has|have) been) )?(?:read|demuxed)"
+_QUANTITY = rf"(?:{_PACKETS}|{_SIZE})"
+_REPORT_MODIFIER = re.compile(r"\b(?:successfully|(?:a )?total of|in total|total)\b", re.IGNORECASE | re.ASCII)
+_SOURCE_LABEL = r"(?: from (?:input file|(?:input )?stream #\d+:\d+))?"
 _READ_SUMMARY = re.compile(
-    rf"(?:successfully )?(?:read {_PACKETS}|{_PACKETS} (?:read|demuxed){_BYTE_COUNT})"
-    rf"(?: from input file)?(?: successfully{_BYTE_COUNT})?",
+    rf"(?:read {_QUANTITY}|{_QUANTITY} {_READ_ACTION}{_BYTE_COUNT}){_SOURCE_LABEL}",
     re.IGNORECASE | re.ASCII,
 )
+_READ_COUNTER = re.compile(rf"{_QUANTITY}|\d+ seeks?", re.IGNORECASE | re.ASCII)
 _DECODE_SUMMARY = re.compile(
-    r"\d+ frames? (?:successfully )?decoded(?: \(\d+ samples?\))?|0 (?:decoding )?errors?",
+    r"\d+ frames? decoded(?: \(\d+ samples?\))?|0 (?:decoding )?errors?",
     re.IGNORECASE | re.ASCII,
 )
 _INPUT_FILE_LABEL = re.compile(r"input file #\d+ \(<path>\):", re.IGNORECASE | re.ASCII)
@@ -712,10 +725,16 @@ def _is_read_report(line: str) -> bool:
     report = _REPORT_PREFIX.sub("", line.strip(), count=1)
     if _INPUT_FILE_LABEL.fullmatch(report):
         return True
-    fields = re.split(r"[,;]", report.rstrip(".;"), maxsplit=3)
+    # Положение признака успеха и общего количества не меняет смысл отчёта.
+    # Любые другие слова, включая отрицание и ошибки, остаются для полной проверки.
+    report = _REPORT_MODIFIER.sub(" ", report)
+    fields = [" ".join(field.split()) for field in re.split(r"[,;]", report.rstrip(".;"))]
+    if not (_READ_SUMMARY.fullmatch(fields[0]) or _DECODE_SUMMARY.fullmatch(fields[0])):
+        return False
     return all(
-        _READ_SUMMARY.fullmatch(field.strip()) or _DECODE_SUMMARY.fullmatch(field.strip())
-        for field in fields
+        _READ_COUNTER.fullmatch(field) or _DECODE_SUMMARY.fullmatch(field)
+        or _READ_SUMMARY.fullmatch(field)
+        for field in fields[1:]
     )
 
 
@@ -727,9 +746,10 @@ def _failure_reason(stderr: str) -> _FailureReason:
     # При уровне error сообщение о чтении нельзя списывать на несовместимость
     # кодека. Нейтральная статистика должна занимать всю строку.
     for line in re.finditer(r"[^\r\n]+", stderr):
-        if _is_read_report(line.group()):
+        message = line.group()
+        if _is_read_report(message):
             continue
-        if _INPUT_OPERATION.search(stderr, *line.span()):
+        if _INPUT_OPERATION.search(message) or (_STREAM_SUBJECT.search(message) and _SHORT_INPUT.search(message)):
             return _FailureReason.READ_ERROR
         if _independent_failure(stderr, *line.span()):
             independent_error = True
@@ -952,11 +972,18 @@ def _last_frame_duration(
 
 
 @contextmanager
-def _protected_inputs(sequence: FrameSequence) -> Iterator[None]:
+def _protected_inputs(sequence: FrameSequence) -> Iterator[Callable[[], None]]:
     """Удерживает проверенные записи JPEG до завершения чтения кодировщиком."""
     try:
-        with protected_frames(sequence):
-            yield
+        with protected_frames(sequence), watch_jpegs(sequence.folder) as changed:
+            def check_inputs() -> None:
+                confirm_sequence(sequence)
+                if changed():
+                    raise ValidationError("Состав или метаданные JPEG изменились при запуске FFmpeg.")
+
+            yield check_inputs
+            # Изменение при создании процесса ещё можно обнаружить до публикации.
+            check_inputs()
     except (ValidationError, PermissionError) as exc:
         raise VideoRebuildError(f"Не удалось обеспечить неизменность входов JPEG и FFmpeg: {exc}") from exc
 
@@ -1049,6 +1076,7 @@ def _run_ffmpeg(
     container_duration: Decimal,
     audio_timestamp_repair: _AudioTimestampRepair | None,
     audio_stream_index: int | None = None,
+    before_start: Callable[[], None] | None = None,
 ) -> None:
     command = [
         ffmpeg,
@@ -1119,7 +1147,7 @@ def _run_ffmpeg(
     command.extend(
         ["-movflags", "+faststart+use_metadata_tags", "-y", os.fspath(temporary_output)]
     )
-    _run_command(command, timeout=FFMPEG_TIMEOUT_SECONDS, operation="ffmpeg")
+    _run_command(command, timeout=FFMPEG_TIMEOUT_SECONDS, operation="ffmpeg", before_start=before_start)
 
 
 def _last_video_packet_duration_filter(
@@ -1152,9 +1180,12 @@ def _run_command(
     *,
     timeout: int,
     operation: str,
+    before_start: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     started_at = time.monotonic()
     logger.info("Запущен %s: %s", operation, subprocess.list2cmdline(command))
+    if before_start is not None:
+        before_start()
     try:
         completed = subprocess.run(
             command,

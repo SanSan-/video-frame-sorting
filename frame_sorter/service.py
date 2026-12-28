@@ -98,11 +98,11 @@ def _capture_frames(
         for frame in sequence.frames:
             with frame.path.open("rb") as source, (directory / frame.name).open("xb") as target:
                 shutil.copyfileobj(source, target)
-        confirm_sequence(sequence)
     copied = validate_frames_directory(directory)
     resources.enter_context(protected_frames(copied))
     if {frame.name: file_sha256(frame.path) for frame in copied.frames} != expected_hashes:
         raise ValidationError("Копия кадров не соответствует подтверждённой сортировке.")
+    confirm_sequence(sequence)
     return copied
 
 

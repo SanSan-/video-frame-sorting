@@ -347,7 +347,9 @@ def test_ffmpeg_output_limit_cannot_precede_video_timeline(
         *,
         timeout: int,
         operation: str,
+        before_start=None,
     ) -> subprocess.CompletedProcess[str]:
+        assert before_start is None
         assert timeout == video.FFMPEG_TIMEOUT_SECONDS
         assert operation == "ffmpeg"
         commands.append(list(command))

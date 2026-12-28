@@ -6,14 +6,15 @@ import csv
 import hashlib
 import io
 import json
+import mmap
 import ntpath
 import os
 import re
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, Iterator, NoReturn
 
 from filelock import FileLock, Timeout
 
@@ -27,6 +28,7 @@ from frame_sorter.io_utils import (
     atomic_write_json,
     atomic_write_text,
     completed_transactions,
+    confirm_history,
     confirm_sequence,
     expand_user_path,
     file_sha256,
@@ -40,6 +42,7 @@ from frame_sorter.io_utils import (
     snapshot_digest,
     transaction_journals,
     validate_frames_directory,
+    watch_jpegs,
 )
 from frame_sorter.models import AnalysisSettings, FrameSequence, RenamePreview, RenameResult
 from frame_sorter.windows_files import (
@@ -73,14 +76,31 @@ TARGET_ROLLBACK_PHASES = frozenset(
 CaptureFrames = Callable[[FrameSequence, dict[str, str]], None]
 
 
+@contextmanager
+def _watch_plan(folder: Path) -> Iterator[None]:
+    """Выявляет и замену с возвратом исходного содержимого до конца строгой проверки."""
+    state = folder / STATE_DIRECTORY_NAME
+    with ExitStack() as watches:
+        try:
+            frames = watches.enter_context(watch_jpegs(folder))
+            history = watches.enter_context(watch_directory(state)) if state.is_dir() else None
+        except OSError as exc:
+            raise ValidationError(f"Не удалось установить наблюдение при проверке плана: {exc}") from exc
+        yield
+        if frames() or (history and history()):
+            raise ValidationError("Во время проверки изменились JPEG или история переименований.")
+
+
 def preview_rename(
     folder: str | Path, csv_path: str | Path, *, expected: PlanExpectation | None = None,
     capture: CaptureFrames | None = None,
 ) -> RenamePreview:
     """Полностью проверяет план без изменения исходных файлов."""
-    sequence, plan, metadata = _validated_plan(folder, csv_path, expected, preview=True)
-    if capture is not None:
-        capture(sequence, {item["name"]: item["sha256"] for item in metadata["snapshot"]})
+    root = _resolve_folder(folder)
+    with _watch_plan(root):
+        sequence, plan, metadata = _validated_plan(root, csv_path, expected, preview=True)
+        if capture is not None:
+            capture(sequence, {item["name"]: item["sha256"] for item in metadata["snapshot"]})
     changes = [(source, target) for source, target in plan if source != target]
     return RenamePreview(
         folder=sequence.folder,
@@ -140,19 +160,24 @@ def _apply_locked(
     emit_event: ProgressCallback | None,
     expected: PlanExpectation | None,
 ) -> RenameResult:
-    sequence, plan, metadata = _validated_plan(folder, csv_path, expected)
-    changes = [(source, target) for source, target in plan if source != target]
-    transaction_id = uuid.uuid4().hex
-    journal_path, journal, entries = _prepare_transaction(
-        folder,
-        sequence,
-        changes,
-        metadata,
-        csv_path,
-        transaction_id,
-    )
+    with _watch_plan(folder):
+        sequence, plan, metadata = _validated_plan(folder, csv_path, expected)
+        changes = [(source, target) for source, target in plan if source != target]
+        transaction_id = uuid.uuid4().hex
+        journal_path, journal, entries = _prepare_transaction(
+            folder,
+            sequence,
+            changes,
+            metadata,
+            csv_path,
+            transaction_id,
+        )
     try:
-        atomic_write_json(journal_path, journal)
+        with ExitStack() as history_locks:
+            if os.name == "nt":
+                for name, _, _ in sequence.history:
+                    history_locks.enter_context(read_lock(journal_path.parent / name))
+            atomic_write_json(journal_path, journal, before_replace=partial(confirm_history, sequence))
         undo_csv = _execute_transaction(
             folder,
             sequence,
@@ -326,34 +351,67 @@ def _publish_undo_pair(
 def _complete_verified(
     folder: Path, snapshot: list[dict[str, int | str]], path: Path, journal: dict[str, Any],
 ) -> None:
-    """Сохраняет восстанавливаемую фазу до последней проверки под защитой JPEG."""
-    def verify() -> None:
-        # Даже защищённому от записи JPEG Windows разрешает менять время.
-        with watch_directory(folder) as changed:
-            _check_target_metadata(folder, snapshot)
+    """Устанавливает журнал с восстанавливаемой фазой вплоть до проверки по месту."""
+    def commit(ready: int, temporary: Path, target: Path) -> None:
+        offset = _stage_completion(ready, temporary, target, journal)
+        publish_verified_journal(ready, target)
+        _confirm_installed_journal(ready, offset, folder, snapshot, changed)
+
+    completed = {**journal, "status": "completed"}
+    if os.name == "nt":
+        with watch_jpegs(folder) as changed:
+            atomic_write_json(path, completed, publish_locked=commit)
+    else:
+        atomic_write_json(path, completed, before_replace=partial(_check_target_metadata, folder, snapshot))
+    journal["status"] = "completed"
+
+
+def _stage_completion(ready: int, temporary: Path, target: Path, journal: dict[str, Any]) -> int:
+    """Сохраняет владельца до снятия признака удаления, обе записи остаются восстанавливаемыми."""
+    def checkpoint(pending: Path, destination: Path) -> None:
+        with pending_journal(pending):
+            os.replace(pending, destination)
+
+    # Оба значения одинаковой длины. Меняем только поле верхнего уровня, сохраняя
+    # остальной JSON и возможность прочитать verifying при остановке после переноса.
+    expected = (json.dumps(journal, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    prefix = b'\n  "status": "'
+    offset = expected.index(prefix) + len(prefix)
+    with mmap.mmap(ready, 0) as data:
+        if data[offset:offset + 9] != b"completed":
+            raise TransactionError("Неверный статус подготовленного журнала.")
+        data[offset:offset + 9] = b"verifying"
+        if data[:] != expected:
+            raise TransactionError("Содержимое подготовленного журнала изменилось.")
+        data.flush()
+    os.fsync(ready)
+    journal["completion_stage"] = {
+        "name": temporary.name, "identity": _file_identity(ready),
+        "sha256": hashlib.sha256(expected).hexdigest(),
+    }
+    atomic_write_json(target, journal, publish=checkpoint)
+    return offset
+
+
+def _confirm_installed_journal(
+    ready: int, offset: int, folder: Path, snapshot: list[dict[str, int | str]],
+    changed: Callable[[], bool],
+) -> None:
+    """Читатели не могут открыть запись до завершения проверки и сброса данных."""
+    with mmap.mmap(ready, 0) as data:
+        _check_target_metadata(folder, snapshot)
+        if changed():
+            raise TransactionError("Изменились метаданные JPEG при завершении транзакции.")
+        try:
+            data[offset:offset + 9] = b"completed"
+            data.flush()
+            os.fsync(ready)
             if changed():
                 raise TransactionError("Изменились метаданные JPEG при завершении транзакции.")
-
-    def commit(temporary: Path, target: Path) -> None:
-        if os.name != "nt":
-            verify()
-            os.replace(temporary, target)
-            return
-
-        def checkpoint(pending: Path, destination: Path) -> None:
-            with pending_journal(pending):
-                os.replace(pending, destination)
-                verify()
-                publish_verified_journal(ready, destination)
-
-        # Остановка до подтверждения оставляет verifying с данными обеих частей
-        # обратного плана. Для возврата этого статуса повторная запись не нужна.
-        with windows_file(temporary, delete=True) as ready:
-            mark_for_deletion(ready)
-            atomic_write_json(target, journal, publish=checkpoint)
-
-    atomic_write_json(path, {**journal, "status": "completed"}, publish=commit)
-    journal["status"] = "completed"
+        except (Exception, KeyboardInterrupt):
+            data[offset:offset + 9] = b"verifying"
+            data.flush()
+            raise
 
 
 def _run_rename_phase(
@@ -927,9 +985,36 @@ def _rollback_transaction(
     _set_status(journal_path, journal, "rollback_sources")
     _restore_sources(entries)
     _verify_restored_sources(entries)
+    _remove_completion_stage(journal_path, journal)
     _remove_unfinished_undo(folder, journal_path, journal)
     _check_temporary_files(folder, journal["transaction_id"], set())
     _set_status(journal_path, journal, "rolled_back")
+
+
+def _remove_completion_stage(path: Path, journal: dict[str, Any]) -> None:
+    """Чужое, изменённое или незарегистрированное содержимое не удаляем."""
+    stage = journal.get("completion_stage")
+    pattern = re.compile(rf"\.{re.escape(path.name)}\.[a-z0-9_]+\.tmp", re.IGNORECASE | re.ASCII)
+    try:
+        leftovers = [p for p in path.parent.iterdir() if pattern.fullmatch(p.name)]
+        if not leftovers:
+            return
+        if not isinstance(stage, dict) or [p.name for p in leftovers] != [stage.get("name")]:
+            raise TransactionError("Не подтверждено имя временного журнала.")
+        temporary = leftovers[0]
+        with windows_file(temporary, delete=True) as descriptor:
+            owner = stage.get("identity")
+            if not _valid_file_identity(owner) or _file_identity(descriptor) != owner:
+                raise TransactionError("Временный журнал подменён.")
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != stage.get("sha256"):
+                raise TransactionError("Содержимое временного журнала изменилось.")
+            mark_for_deletion(descriptor)
+        if _part_present(temporary):
+            raise TransactionError("Не удалось удалить временный журнал.")
+    except OSError as exc:
+        raise TransactionError(f"Не удалось проверить временный журнал: {exc}") from exc
 
 
 def _file_identity(file: Path | int) -> list[int]:

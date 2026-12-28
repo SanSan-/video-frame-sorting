@@ -56,6 +56,7 @@ class FrameSequence:
     naming_mode: str
     base_transaction_id: str | None = None
     transaction_generation: int = 0
+    history: frozenset[tuple[str, int, str]] = frozenset()
 
 
 @dataclass(frozen=True)

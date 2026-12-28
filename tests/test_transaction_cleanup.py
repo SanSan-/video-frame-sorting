@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from frame_sorter import io_utils, renamer
+from frame_sorter import io_utils, renamer, windows_files
 from frame_sorter.exceptions import TransactionError
 from frame_sorter.service import analyze_folder, apply_rename, preview_rename, recover_transaction
 from tests.conftest import content_hashes
@@ -645,3 +645,163 @@ except TransactionError:
     assert {p: p.read_bytes() for p in folder.glob("frame-sort-undo-*")} == pairs
     assert not list(folder.glob(".frame-sort-*.tmp"))
     assert analyze_folder(folder).frame_count == len(before)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Фиксация журнала в Windows")
+@pytest.mark.parametrize("operation", ["sort", "undo", "no_moves"])
+@pytest.mark.parametrize("when", ["before", "after", "restored"])
+def test_metadata_change_at_journal_installation(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, operation: str, when: str,
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    if operation != "sort":
+        first = apply_rename(folder, plan)
+        plan = first.undo_csv_path if operation == "undo" else analyze_folder(folder).csv_path
+    previous = set(io_utils.transaction_journals(folder))
+    pairs = set(folder.glob("frame-sort-undo-*"))
+    before = content_hashes(folder)
+    old_time = {p.name: p.stat().st_mtime_ns for p in folder.glob("*.jpg")}
+    set_info = windows_files._set_file_info
+    observed = []
+
+    def interrupt(fd, kind, info):
+        if kind != 22:
+            return set_info(fd, kind, info)
+        frame = min(folder.glob("*.jpg"))
+        if when == "after":
+            set_info(fd, kind, info)
+        stamp = frame.stat().st_mtime_ns + 1_000_000_000
+        os.utime(frame, ns=(stamp, stamp))
+        if when != "after":
+            set_info(fd, kind, info)
+        if when == "restored":
+            previous_stamp = stamp - 1_000_000_000
+            os.utime(frame, ns=(previous_stamp, previous_stamp))
+        journal, = set(io_utils.transaction_journals(folder)) - previous
+        with pytest.raises(PermissionError):
+            journal.read_bytes()
+        observed.append(journal)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(windows_files, "_set_file_info", interrupt)
+        with pytest.raises(TransactionError, match="метаданные JPEG"):
+            apply_rename(folder, plan)
+    journal, = observed
+    assert _read(journal)["status"] == "rolled_back"
+    assert content_hashes(folder) == before
+    assert set(folder.glob("frame-sort-undo-*")) == pairs
+    assert not list(folder.rglob("*.tmp"))
+    for name, stamp in old_time.items():
+        os.utime(folder / name, ns=(stamp, stamp))
+    preview_rename(folder, apply_rename(folder, plan).undo_csv_path)
+
+
+def _stop_at_journal_rename(folder: Path, plan: Path, point: str) -> Path:
+    child = """
+import os, sys
+from frame_sorter import service, windows_files
+set_info = windows_files._set_file_info
+
+def stop(fd, kind, info):
+    if kind == 22 and sys.argv[3] == "before":
+        os._exit(73)
+    set_info(fd, kind, info)
+    if kind == 22:
+        os._exit(74)
+
+windows_files._set_file_info = stop
+service.apply_rename(sys.argv[1], sys.argv[2])
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", child, folder, plan, point],
+        capture_output=True, timeout=30,
+    )
+    assert result.returncode == (73 if point == "before" else 74), result.stderr
+    return _journal(folder)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Прерывание смены имени в Windows")
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("point", ["before", "after"])
+def test_interrupted_journal_installation(frame_directory: Path, explicit: bool, point: str) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    journal = _stop_at_journal_rename(folder, plan, point)
+    assert _read(journal)["status"] == "verifying"
+    with pytest.raises(TransactionError):
+        analyze_folder(folder)
+    selected = journal if explicit else None
+    recover_transaction(folder, selected)
+    assert _read(journal)["status"] == "rolled_back"
+    assert not list(folder.rglob("*.tmp"))
+    assert not list(folder.glob("frame-sort-undo-*"))
+    with pytest.raises(TransactionError):
+        recover_transaction(folder, selected)
+    assert content_hashes(folder) == before
+    preview_rename(folder, plan)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Проверка файла по дескриптору Windows")
+@pytest.mark.parametrize("damage", ["content", "substitution", "locked"])
+def test_unconfirmed_journal_stage_blocks_recovery(frame_directory: Path, damage: str) -> None:
+    folder = frame_directory
+    journal = _stop_at_journal_rename(folder, analyze_folder(folder).csv_path, "before")
+    stage, = journal.parent.glob("*.tmp")
+    data = stage.read_bytes()
+    if damage == "content":
+        stage.write_bytes(b"changed")
+    elif damage == "substitution":
+        stage.rename(stage.with_suffix(".saved"))
+        stage.write_bytes(data)
+    expected = stage.read_bytes()
+    if damage == "locked":
+        with stage.open("rb"), pytest.raises(TransactionError):
+            recover_transaction(folder)
+    else:
+        with pytest.raises(TransactionError):
+            recover_transaction(folder)
+    assert stage.read_bytes() == expected
+    assert _read(journal)["status"] != "rolled_back"
+    with pytest.raises(TransactionError):
+        analyze_folder(folder)
+    if damage != "locked":
+        stage.rename(stage.with_suffix(".foreign"))
+    recover_transaction(folder, journal)
+    assert _read(journal)["status"] == "rolled_back"
+    assert not list(folder.rglob("*.tmp"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Защита временного журнала в Windows")
+def test_reused_stage_name_on_publication_failure(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    publish = renamer.publish_verified_journal
+    reused = []
+
+    def replace_stage(fd, target):
+        pending, = target.parent.glob("*.tmp")
+        publish(fd, target)
+        pending.write_bytes(b"other")
+        reused.append(pending)
+        raise OSError("Отказ после переноса")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "publish_verified_journal", replace_stage)
+        with pytest.raises(TransactionError):
+            apply_rename(folder, plan)
+    foreign, = reused
+    assert foreign.read_bytes() == b"other"
+    assert _read(_journal(folder))["status"] != "rolled_back"
+    assert content_hashes(folder) == before
+    with pytest.raises(TransactionError):
+        recover_transaction(folder)
+    foreign.rename(foreign.with_suffix(".saved"))
+    recover_transaction(folder)
+    assert _read(_journal(folder))["status"] == "rolled_back"
+    assert not list(folder.rglob("*.tmp"))
+    preview_rename(folder, plan)
