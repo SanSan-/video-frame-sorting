@@ -36,7 +36,6 @@ def install(descriptor: int | None, temporary: Path, path: Path) -> None:
         io_utils.install_prepared(descriptor, temporary, path)
         return
     with windows_file(_receipt(path), delete=True, exclusive_create=True) as receipt:
-        mark_for_deletion(receipt)
         with windows_file(path) as previous:
             record = {
                 "receipt": _identity(receipt),

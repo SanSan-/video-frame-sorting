@@ -8,7 +8,7 @@ from typing import Callable, Iterator
 
 
 @contextmanager
-def watch_directory(folder: Path) -> Iterator[Callable[[], bool]]:
+def watch_directory(folder: Path, *, subtree: bool = False) -> Iterator[Callable[[], bool]]:
     """Сигнализирует об изменениях имён, атрибутов, времени или размера за весь обход."""
     if os.name != "nt":
         yield lambda: False
@@ -25,8 +25,8 @@ def watch_directory(folder: Path) -> Iterator[Callable[[], bool]]:
     close = kernel.FindCloseChangeNotification
     close.argtypes = (wintypes.HANDLE,)
     close.restype = wintypes.BOOL
-    # Даже без рекурсии замена журнала может менять время самого каталога состояния.
-    handle = start(str(folder), False, 0x01 | 0x02 | 0x04 | 0x08 | 0x10)
+    # Подписка на поддерево объединяет события JPEG и каталога журнала.
+    handle = start(str(folder), subtree, 0x01 | 0x02 | 0x04 | 0x08 | 0x10)
     if handle == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -48,7 +48,7 @@ def _changed_names(data: bytes) -> Iterator[str]:
 
 @contextmanager
 def watch_files(
-    folder: Path, matches: Callable[[str], bool], *, names_only: bool = False,
+    folder: Path, matches: Callable[[str], bool], *, names_only: bool = False, subtree: bool = False,
 ) -> Iterator[Callable[[], bool]]:
     """Замечает краткие изменения нужных файлов независимо от записи служебных соседей."""
     if os.name != "nt":
@@ -85,7 +85,7 @@ def watch_files(
         ctypes.memset(ctypes.byref(pending), 0, ctypes.sizeof(pending))
         filters = 0x01 | 0x02 if names_only else 0x01 | 0x04 | 0x08 | 0x10
         if not request(
-            handle, data, len(data), False, filters, None, ctypes.byref(pending), None,
+            handle, data, len(data), subtree, filters, None, ctypes.byref(pending), None,
         ):
             raise ctypes.WinError(ctypes.get_last_error())
 
@@ -151,14 +151,16 @@ def _open_handle(
     # FILE_SHARE_READ и, пока FFmpeg пишет в MP4, FILE_SHARE_WRITE. FILE_SHARE_DELETE запрещён.
     sharing = 1 | 2 if writable else 1
     delete_access = 0x00010000
-    open_reparse_point = 0x00200000
+    flags = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
     access = _winapi.GENERIC_READ | (delete_access if delete else 0)
     mode = _winapi.OPEN_EXISTING
     if exclusive_create:
         sharing = 0
         mode = 1  # CREATE_NEW исключает открытие занятого имени.
-        access |= _winapi.GENERIC_WRITE
-    return _winapi.CreateFile(str(path), access, sharing, 0, mode, open_reparse_point, 0)
+        access |= _winapi.GENERIC_WRITE | delete_access
+        # FILE_FLAG_DELETE_ON_CLOSE действует уже при возврате из CreateFile.
+        flags |= 0x04000000
+    return _winapi.CreateFile(str(path), access, sharing, 0, mode, flags, 0)
 
 
 @contextmanager
@@ -183,17 +185,26 @@ def windows_file(
         yield descriptor
 
 
-@contextmanager
-def _descriptor(handle: int, mode: int) -> Iterator[int]:
+def open_temporary(path: str, _flags: int) -> int:
+    """Открыватель FileIO с той же защитой до регистрации, что у журналов."""
+    return _take_handle(_open_handle(Path(path), exclusive_create=True), os.O_RDWR)
+
+
+def _take_handle(handle: int, mode: int) -> int:
     import _winapi
     import msvcrt
 
     try:
-        descriptor = msvcrt.open_osfhandle(handle, mode)
+        return msvcrt.open_osfhandle(handle, mode)
     except OSError:
         _winapi.CloseHandle(handle)
         raise
+
+
+@contextmanager
+def _descriptor(handle: int, mode: int) -> Iterator[int]:
     # После передачи владения в библиотеку C достаточно закрыть файловый дескриптор.
+    descriptor = _take_handle(handle, mode)
     try:
         yield descriptor
     finally:
@@ -204,8 +215,11 @@ def mark_for_deletion(descriptor: int, *, delete: bool = True) -> None:
     """Задаёт удаление проверенного файла при закрытии того же дескриптора."""
     from ctypes import wintypes
 
-    file_disposition_info = 4
-    _set_file_info(descriptor, file_disposition_info, wintypes.BOOLEAN(delete))
+    if delete:
+        _set_file_info(descriptor, 4, wintypes.BOOLEAN(True))  # FileDispositionInfo
+    else:
+        # FileDispositionInfoEx с ON_CLOSE без DELETE снимает флаг самого открытия.
+        _set_file_info(descriptor, 21, wintypes.DWORD(0x08))
 
 
 def _set_file_info(descriptor: int, kind: int, info: object) -> None:

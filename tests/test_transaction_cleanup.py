@@ -153,8 +153,11 @@ apply_rename(sys.argv[1], sys.argv[2])
     )
 
     assert result.returncode == 90
-    stage, = folder.glob(f".frame-sort-undo-*.{part}.*.tmp")
     record = _read(_journal(folder))
+    stage = folder / record["undo_stages"][f"frame-sort-undo-{record['transaction_id']}.{part}"]
+    if os.name == "nt":
+        assert not stage.exists()
+        stage.write_bytes(b"foreign")
     assert stage.name not in record.get("undo_files", {})
     assert stage.name in record["undo_stages"].values()
     if damaged_intent:
@@ -1292,3 +1295,100 @@ def test_invalid_journal_confirmation_blocks_operations(tmp_path: Path, flag) ->
     entries = io_utils.completed_transactions(tmp_path)
     with pytest.raises(TransactionError, match="признак"):
         next(entries)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Наблюдение за файловой системой Windows")
+@pytest.mark.parametrize("route", ["automatic", "folder", "journal"])
+@pytest.mark.parametrize("part", ["journal", "frame", "csv", "stage"])
+def test_reoccupation_inside_final_rollback_check(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, route: str, part: str,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    plan = analyze_folder(folder).csv_path
+    stages = renamer._undo_stage_names
+    installed = renamer._publish_rollback
+    occupied = []
+    passes = 0
+
+    def fail(*args, **kwargs):
+        raise OSError("Остановлено перед подтверждением")
+
+    def intercept(fd, temporary, path, **options):
+        def observe(root, name, intended, owned):
+            nonlocal passes
+            if name.endswith(".meta.json"):
+                passes += 1
+                if passes == 5:
+                    csv = name.removesuffix(".meta.json") + ".csv"
+                    target = {
+                        "journal": temporary,
+                        "frame": root / f".frame-sort-{path.stem[12:]}-00000000.tmp",
+                        "csv": root / csv,
+                        "stage": root / intended[csv],
+                    }[part]
+                    with target.open("xb") as stream:
+                        stream.write(b"foreign")
+                    occupied.append(target)
+            return stages(root, name, intended, owned)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(renamer, "_undo_stage_names", observe)
+            installed(fd, temporary, path, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "_complete_verified", fail)
+        patch.setattr(renamer, "_publish_rollback", intercept if route == "automatic" else fail)
+        with pytest.raises(TransactionError):
+            apply_rename(folder, plan)
+        journal = _journal(folder)
+        if route != "automatic":
+            patch.setattr(renamer, "_publish_rollback", intercept)
+            with pytest.raises(TransactionError):
+                recover_transaction(folder, journal if route == "journal" else None)
+    target, = occupied
+    assert target.read_bytes() == b"foreign"
+    assert _read(journal)["status"] == "rollback_sources"
+    with pytest.raises(TransactionError):
+        analyze_folder(folder)
+    target.unlink()
+    recover_transaction(folder)
+    assert content_hashes(folder) == original
+    assert _read(journal)["status"] == "rolled_back"
+    preview_rename(folder, plan)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="События изменения метаданных Windows")
+@pytest.mark.parametrize("kind", ["sort", "undo", "no_moves"])
+def test_timestamp_restored_while_preparing_undo(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    if kind != "sort":
+        first = apply_rename(folder, plan)
+        plan = first.undo_csv_path if kind == "undo" else analyze_folder(folder).csv_path
+    original = content_hashes(folder)
+    pairs = set(folder.glob("frame-sort-undo-*"))
+    history = set(io_utils.transaction_journals(folder))
+    prepare = renamer._write_undo_plan
+
+    def change(*args, **kwargs):
+        path = min(folder.glob("*.jpg"))
+        stamp = path.stat().st_mtime_ns
+        os.utime(path, ns=(stamp, stamp + 1_000_000_000))
+        assert path.stat().st_mtime_ns != stamp
+        os.utime(path, ns=(stamp, stamp))
+        assert path.stat().st_mtime_ns == stamp
+        return prepare(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "_write_undo_plan", change)
+        with pytest.raises(TransactionError, match="метаданные JPEG"):
+            apply_rename(folder, plan)
+    journal, = set(io_utils.transaction_journals(folder)) - history
+    assert _read(journal)["status"] == "rolled_back"
+    assert set(folder.glob("frame-sort-undo-*")) == pairs
+    assert content_hashes(folder) == original
+    preview_rename(folder, plan)
+    apply_rename(folder, plan)

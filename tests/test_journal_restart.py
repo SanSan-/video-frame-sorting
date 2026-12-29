@@ -185,3 +185,52 @@ def test_changed_phase_record_blocks_cleanup(frame_directory: Path, replace: boo
 
     stage.unlink()
     _assert_recovery(folder, journal, original, True)
+
+
+_STOP_OPEN = """
+import os, sys
+from pathlib import Path
+from frame_sorter import service, windows_files
+
+root, plan, part = sys.argv[1:]
+create = windows_files._open_handle
+
+def stop(path, **kwargs):
+    handle = create(path, **kwargs)
+    if kwargs.get("exclusive_create") and path.suffix == part and any(Path(root).glob(".frame-sort-*.tmp")):
+        print(path, flush=True)
+        os._exit(87)
+    return handle
+
+windows_files._open_handle = stop
+service.apply_rename(root, plan)
+"""
+
+
+@pytest.mark.parametrize("part", [".transfer", ".tmp"])
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("foreign", [False, True])
+def test_stop_at_creation_before_first_write(
+    frame_directory: Path, part: str, explicit: bool, foreign: bool,
+) -> None:
+    folder = frame_directory
+    original = content_hashes(folder)
+    plan = analyze_folder(folder).csv_path
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", _STOP_OPEN, folder, plan, part],
+        capture_output=True, timeout=30,
+    )
+    assert result.returncode == 87, result.stderr
+    temporary = Path(result.stdout.decode("utf-8").strip())
+    journal, = io_utils.transaction_journals(folder)
+    assert temporary.parent == journal.parent
+    assert not temporary.exists()
+    assert list(folder.glob(".frame-sort-*.tmp"))
+    if foreign:
+        temporary.write_bytes(b"foreign")
+        with pytest.raises(TransactionError):
+            recover_transaction(folder, journal if explicit else None)
+        assert temporary.read_bytes() == b"foreign"
+        temporary.unlink()
+    _assert_recovery(folder, journal, original, explicit)
+    preview_rename(folder, plan)

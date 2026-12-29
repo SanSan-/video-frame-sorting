@@ -666,10 +666,14 @@ _TIME_VALUE = (
     r"\s*(?P<time>(?:\d{1,12}:[0-5]\d:)?\d{1,18}(?:\.\d{1,24})?)"
     r"(?:\s*(?P<unit>milliseconds?|ms|microseconds?|[uµμ]s|seconds?|secs?|s))?(?!\w|\.\d)"
 )
-_END_TIME = re.compile(r"\b(?:at|after)" + _TIME_VALUE, re.IGNORECASE | re.ASCII)
-_EXPECTED_TIME = re.compile(
-    r"\b(?:expected|declared|advertised)(?:\s+(?:duration|end|length))?"
-    r"(?:\s+(?:of|at|is|was))?(?:\s*[:=])?" + _TIME_VALUE, re.IGNORECASE | re.ASCII,
+_DURATION_LABEL = r"(?:expected|declared|advertised)"
+_REPORT_TIME = re.compile(
+    rf"\b(?:(?P<expected>{_DURATION_LABEL})(?:\s+(?:duration|end|length))?"
+    r"(?:\s+(?:of|at|is|was))?(?:\s*[:=])?|at|after)" + _TIME_VALUE, re.IGNORECASE | re.ASCII,
+)
+_DURATION_CONTINUATION = re.compile(
+    rf"(?:;|\r\n?|\n)(?=[ \t]*(?:\([ \t]*)?{_DURATION_LABEL}\b)|"
+    r"(?<=,)(?:\r\n?|\n)(?=[ \t]*(?:stream|track|file)\b)", re.IGNORECASE | re.ASCII,
 )
 _SHORT_INPUT = re.compile(
     r"\b(?:premature(?:ly)?|truncated|interrupted|too (?:early|soon|short)|"
@@ -705,8 +709,9 @@ _DECODE_SUMMARY = re.compile(
     r"\d+ frames? decoded(?: \(\d+ samples?\))?",
     re.IGNORECASE | re.ASCII,
 )
+_ERROR_LABEL = r"(?:(?:decoding|read|reading) )?errors?"
 _NO_ERRORS = re.compile(
-    r"0+ (?:(?:decoding|read|reading) )?errors?",
+    rf"0+ {_ERROR_LABEL}|{_ERROR_LABEL} ?[:=] ?0+",
     re.IGNORECASE | re.ASCII,
 )
 _REPORT_GROUP = re.compile(r"\(([^()]+)\)")
@@ -790,6 +795,20 @@ def _report_seconds(match: re.Match[str]) -> Fraction:
     return value
 
 
+def _short_duration(report: str) -> bool:
+    """Сопоставляет соседние позицию и длительность в любом порядке, каждую только один раз."""
+    previous = None
+    for current in _REPORT_TIME.finditer(report):
+        if previous is None or bool(previous["expected"]) == bool(current["expected"]):
+            previous = current
+            continue
+        position, expected = (previous, current) if current["expected"] else (current, previous)
+        if _report_seconds(position) < _report_seconds(expected):
+            return True
+        previous = None
+    return False
+
+
 def _stream_interrupted(message: str) -> bool:
     if not _STREAM_SUBJECT.search(message):
         return False
@@ -799,22 +818,18 @@ def _stream_interrupted(message: str) -> bool:
         return False
     if _UNEXPECTED.search(message):
         return True
-    expected = _EXPECTED_TIME.search(message)
-    if expected is None:
-        return False
-    limit = _report_seconds(expected)
-    # «expected end at ...» само содержит предлог at, но не фактическую позицию.
-    return any(
-        _report_seconds(position) < limit
-        for position in _END_TIME.finditer(message)
-        if not expected.start() <= position.start() < expected.end()
-    )
+    return any(_short_duration(report) for report in message.split(";"))
 
 
 def _failure_reason(stderr: str) -> _FailureReason:
     """Сбой чтения важнее несовместимости независимо от порядка сообщений."""
     if _READ_ERROR.search(stderr):
         return _FailureReason.READ_ERROR
+    # Сохраняем границы самостоятельных сводок. Переносы внутри показаний времени
+    # и перед продолжением одного сообщения не должны разрывать пару.
+    if _END_WORD.search(stderr):
+        stderr = _REPORT_TIME.sub(lambda m: " ".join(m.group().split()), stderr)
+        stderr = _DURATION_CONTINUATION.sub(" ", stderr)
     independent_error = False
     # При уровне error сообщение о чтении нельзя списывать на несовместимость
     # кодека. Нейтральная статистика должна занимать всю строку.

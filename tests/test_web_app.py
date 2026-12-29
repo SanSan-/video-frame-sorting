@@ -1364,6 +1364,11 @@ def test_history_changes_during_sort_check(
         assert cli.main(["apply", *args]) == 1
     else:
         assert rename_frames.main([*args, "--apply"]) == 1
+    assert checks == (2 if entry == "web" else 1)
+    if os.name == "nt":
+        assert _transaction_files(folder) == before
+        _damage_journal_path(first.journal_path, "csv_path")
+    assert cli.main(["preview", *args]) == 1
     assert first.journal_path.read_bytes() != before[first.journal_path]
     first.journal_path.write_bytes(before[first.journal_path])
     assert _transaction_files(folder) == before

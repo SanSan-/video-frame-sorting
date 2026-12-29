@@ -52,6 +52,7 @@ from frame_sorter.windows_files import (
     read_lock,
     publish_verified_journal,
     watch_directory,
+    watch_files,
     windows_file,
 )
 
@@ -85,29 +86,33 @@ def _watch_plan(folder: Path, hold: ExitStack | None = None) -> Iterator[None]:
         try:
             # Открытие основного имени до подписки отделяет отложенное обновление
             # атрибутов жёсткой ссылки от событий текущей операции.
-            with ExitStack() as initial:
-                _protect_history(folder, initial)
-                frames = watches.enter_context(watch_jpegs(folder, include_history=True))
-                history = watches.enter_context(watch_directory(state)) if state.is_dir() else None
+            protected = _protect_history(folder, hold if hold is not None else watches)
+            frames = watches.enter_context(watch_jpegs(folder, include_history=True))
+            history = watches.enter_context(watch_directory(state)) if state.is_dir() else None
         except OSError as exc:
             raise ValidationError(f"Не удалось установить наблюдение при проверке плана: {exc}") from exc
-        yield
-        # Оповещение о записи может задержаться до закрытия последнего писателя.
-        # Сначала исключаем открытых писателей, затем проверяем накопленные события.
-        _protect_history(folder, hold if hold is not None else watches)
-        if frames() or (history and history()):
+        # Проверяем и промежуток между перечислением файлов и началом наблюдения.
+        if os.name == "nt" and protected != {p.name for p in transaction_journals(folder)}:
+            raise ValidationError("Перед проверкой изменилась история переименований.")
+        try:
+            yield
+        except PermissionError as exc:
+            raise ValidationError(f"При проверке недоступны кадры, план или история переименований: {exc}") from exc
+        if (history and history()) or frames():
             raise ValidationError("Во время проверки изменились JPEG или история переименований.")
 
 
-def _protect_history(folder: Path, locks: ExitStack) -> None:
+def _protect_history(folder: Path, locks: ExitStack) -> set[str]:
     if os.name != "nt":
-        return
+        return set()
     try:
-        for journal in transaction_journals(folder):
+        journals = transaction_journals(folder)
+        for journal in journals:
             locks.enter_context(read_lock(journal))
             # Блокировка точки повторного разбора не удерживает цель чтения.
             if journal.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise ValidationError("Нельзя защитить файл истории по ссылке. Верните обычный журнал.")
+        return {p.name for p in journals}
     except OSError as exc:
         raise ValidationError(f"Недоступна история переименований при проверке плана: {exc}") from exc
 
@@ -352,7 +357,7 @@ def _publish_undo_pair(
         if file_sha256(path) != hashlib.sha256(text.encode("utf-8")).hexdigest():
             raise TransactionError(f"Содержимое обратного плана изменилось: {path.name}")
 
-    with ExitStack() as locks:
+    with ExitStack() as locks, watch_jpegs(sequence.folder) as changed:
         snapshot = _verify_targets(sequence.folder, plan, original_snapshot, locks)
         undo_csv, undo_plan_id = _write_undo_plan(
             sequence,
@@ -366,12 +371,13 @@ def _publish_undo_pair(
         )
         journal["undo_csv_path"] = str(undo_csv)
         journal["undo_plan_id"] = undo_plan_id
-        _complete_verified(sequence.folder, snapshot, journal_path, journal)
+        _complete_verified(sequence.folder, snapshot, journal_path, journal, changed)
     return undo_csv
 
 
 def _complete_verified(
     folder: Path, snapshot: list[dict[str, int | str]], path: Path, journal: dict[str, Any],
+    changed: Callable[[], bool],
 ) -> None:
     """Устанавливает журнал с восстанавливаемой фазой вплоть до проверки по месту."""
     def commit(ready: int, temporary: Path, target: Path) -> None:
@@ -381,8 +387,7 @@ def _complete_verified(
 
     completed = {**journal, "status": "completed"}
     if os.name == "nt":
-        with watch_jpegs(folder) as changed:
-            atomic_write_json(path, {**completed, "confirmation_pending": 1}, publish_locked=commit)
+        atomic_write_json(path, {**completed, "confirmation_pending": 1}, publish_locked=commit)
     else:
         atomic_write_json(path, completed, before_replace=partial(_check_target_metadata, folder, snapshot))
     journal["status"] = "completed"
@@ -1013,7 +1018,7 @@ def _rollback_transaction(
         if recovered:
             result["recovered"] = True
         if os.name == "nt":
-            publish = partial(_publish_rollback, verify=partial(_check_restored, folder, journal_path, result))
+            publish = partial(_publish_rollback, folder=folder, journal=result)
             atomic_write_json(journal_path, {**result, "confirmation_pending": 1}, publish=publish)
             result["status"] = "rolled_back"
         else:
@@ -1044,13 +1049,28 @@ def _journal_stages(path: Path) -> list[Path]:
 
 
 def _publish_rollback(
-    descriptor: int | None, temporary: Path, path: Path, *, verify: Callable[[], None],
+    descriptor: int | None, temporary: Path, path: Path, *, folder: Path, journal: dict[str, Any],
 ) -> None:
     """Остановка до проверки остатков оставляет читаемую фазу восстановления."""
     if descriptor is None:
         raise TransactionError("Для подтверждения отката нужен защищённый журнал.")
     journal_transfer.install(descriptor, temporary, path)
-    with mmap.mmap(descriptor, 0) as data:
+    transaction = journal["transaction_id"].casefold()
+
+    def related(name: str) -> bool:
+        return transaction in name.casefold()
+
+    def verify() -> None:
+        _check_restored(folder, path, journal)
+        if history_changed() or changed():
+            raise TransactionError("Во время проверки отката изменились имена файлов транзакции.")
+
+    # Одна подписка охватывает оба каталога. Для вынесенной по ссылке истории нужна и прямая.
+    with (
+        watch_files(folder, related, names_only=True, subtree=True) as changed,
+        watch_files(path.parent, related, names_only=True) as history_changed,
+        mmap.mmap(descriptor, 0) as data,
+    ):
         pending = b'"rollback_sources"'
         prefix = b'\n  "status": '
         offset = data.find(prefix) + len(prefix)

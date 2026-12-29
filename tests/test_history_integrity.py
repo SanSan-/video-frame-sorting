@@ -208,13 +208,15 @@ def _swap_history(journal: Path) -> None:
     incoming = state.with_name("incoming")
     data = read_artifact_json(journal)
     atomic_write_json(incoming / journal.name, {**data, "undo_plan_id": "other"})
-    state.rename(saved)
-    incoming.rename(state)
     try:
+        state.rename(saved)
+        incoming.rename(state)
         assert read_artifact_json(journal)["undo_plan_id"] == "other"
     finally:
-        state.rename(incoming)
-        saved.rename(state)
+        if saved.exists():
+            if state.exists():
+                state.rename(incoming)
+            saved.rename(state)
         (incoming / journal.name).unlink()
         incoming.rmdir()
 
@@ -262,7 +264,7 @@ def test_history_directory_during_strict_check(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Наблюдение за каталогом в Windows")
-@pytest.mark.parametrize("change", ["directory", "earlier", "latest"])
+@pytest.mark.parametrize("change", ["directory", "earlier", "latest", "mapped_first", "mapped_last"])
 def test_history_directory_during_web_copy(
     frame_directory: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
@@ -293,6 +295,9 @@ def test_history_directory_during_web_copy(
             copies.append(Path(target.name).parent)
             if change == "directory":
                 _swap_history(first.journal_path)
+            elif change.startswith("mapped"):
+                with ExitStack() as writer:
+                    _mapped_write((first if change == "mapped_first" else latest).journal_path, writer)
             else:
                 _hold_reverted_write(handles, (first if change == "earlier" else latest).journal_path)
 
@@ -342,8 +347,8 @@ def test_open_history_writer_during_check(
 
     def alter(*args, **kwargs):
         result = hashes(*args, **kwargs)
-        _hold_reverted_write(handles, journal)
         attempts.append(journal)
+        _hold_reverted_write(handles, journal)
         return result
 
     @contextmanager
@@ -364,3 +369,58 @@ def test_open_history_writer_during_check(
     assert _files(folder) == before
     with journal.open("rb"):
         apply_rename(folder, plan)
+
+
+def _mapped_write(journal: Path, handles: ExitStack) -> None:
+    import mmap
+
+    with journal.open("r+b") as writer:
+        mapping = handles.enter_context(mmap.mmap(writer.fileno(), 0))
+    offset = mapping.find(b'csv_path": "') + len(b'csv_path": "')
+    previous = mapping[offset]
+    mapping[offset] = ord("!")
+    assert journal.read_bytes()[offset] == ord("!")
+    mapping[offset] = previous
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Отображение файлов Windows")
+@pytest.mark.parametrize("earlier", [True, False])
+@pytest.mark.parametrize("undo", [True, False])
+@pytest.mark.parametrize("action", [preview_rename, apply_rename])
+@pytest.mark.parametrize("timing", ["before", "during"])
+def test_history_mapping_excluded_through_validation(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, earlier: bool, undo: bool, action, timing: str,
+) -> None:
+    from frame_sorter import renamer
+
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    last = apply_rename(folder, analyze_folder(folder).csv_path)
+    journal = (first if earlier else last).journal_path
+    plan = last.undo_csv_path if undo else analyze_folder(folder).csv_path
+    before = _files(folder)
+    hashes = renamer.protected_frame_hashes
+    attempts = []
+
+    def probe(*args):
+        result = hashes(*args)
+        attempts.append(journal)
+        with ExitStack() as writer, pytest.raises(PermissionError):
+            _mapped_write(journal, writer)
+        return result
+
+    with monkeypatch.context() as patch, ExitStack() as handles:
+        patch.setattr(renamer, "protected_frame_hashes", probe)
+        if timing == "before":
+            _mapped_write(journal, handles)
+            with pytest.raises(ValidationError, match="истори"):
+                action(folder, plan)
+            assert not attempts
+            assert _files(folder) == before
+        else:
+            action(folder, plan)
+            assert attempts == [journal]
+    with journal.open("r+b"):
+        pass
+    if timing == "before":
+        action(folder, plan)

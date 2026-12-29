@@ -229,8 +229,16 @@ def test_history_replaced_during_strict_check(
         else:
             assert _web_action(folder, action) == "failed"
 
-    assert calls and not encoded
+    assert len(calls) == (2 if action == "undo" else 1)
+    assert not encoded
+    if os.name == "nt":
+        assert _transaction_files(folder) == before
+        atomic_write_json(journal, {**original, field: value})
     assert json.loads(journal.read_text(encoding="utf-8")) == {**original, field: value}
+    damaged = _transaction_files(folder)
+    with pytest.raises(ValidationError):
+        apply_rename(folder, result.undo_csv_path)
+    assert _transaction_files(folder) == damaged
     atomic_write_json(journal, original)
     assert before == _transaction_files(folder)
     assert not folder.with_name(folder.name + "_sorted.mp4").exists()

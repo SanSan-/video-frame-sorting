@@ -21,7 +21,8 @@ from PIL import Image
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.models import FrameEntry, FrameSequence
 from frame_sorter.windows_files import (
-    FileTransaction, mark_for_deletion, read_lock, rename_prepared, watch_directory, watch_files, windows_file,
+    FileTransaction, mark_for_deletion, open_temporary, read_lock, rename_prepared, watch_directory, watch_files,
+    windows_file,
 )
 
 FRAME_NAME_RE = re.compile(
@@ -101,12 +102,13 @@ def confirm_sequence(sequence: FrameSequence) -> None:
     state = folder / STATE_DIRECTORY_NAME
     try:
         with ExitStack() as watches:
-            changed = watches.enter_context(watch_directory(folder))
+            changed = watches.enter_context(watch_directory(folder, subtree=True))
             history = watches.enter_context(watch_directory(state)) if state.is_dir() else None
             current = validate_frames_directory(folder)
             # В Windows равенство Path не гарантирует совпадения регистра имён.
             same_names = all(a.name == b.name for a, b in zip(sequence.frames, current.frames))
-            if current != sequence or not same_names or changed() or (history and history()):
+            # Сначала проверяем отдельную подписку на историю, в том числе вынесенную по ссылке.
+            if current != sequence or not same_names or (history and history()) or changed():
                 raise ValidationError("Каталог кадров или история переименований изменились во время проверки.")
     except OSError as exc:
         raise ValidationError(f"Не удалось проверить каталог кадров: {exc}") from exc
@@ -341,15 +343,17 @@ class _StagedFile(io.FileIO):
         try:
             self._create(temporary)
             on_stage(temporary, destination, self.fileno())
+            if os.name == "nt":
+                mark_for_deletion(self.fileno(), delete=False)
         except (Exception, KeyboardInterrupt):
             if not self.closed:
-                # Повторная регистрация идемпотентна. Занятое имя не открывалось.
                 with self:
-                    on_stage(temporary, destination, self.fileno())
+                    if os.name != "nt":
+                        on_stage(temporary, destination, self.fileno())
             raise
 
     def _create(self, temporary: Path) -> None:
-        super().__init__(temporary, "x")
+        super().__init__(temporary, "x", opener=open_temporary if os.name == "nt" else None)
 
 
 def _write_text(descriptor: int, text: str) -> None:
@@ -385,7 +389,6 @@ def _prepared_text(path: Path, text: str) -> Iterator[tuple[int | None, Path]]:
     if os.name == "nt":
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         with windows_file(temporary, exclusive_create=True, delete=True) as descriptor:
-            mark_for_deletion(descriptor)
             _write_text(descriptor, text)
             yield descriptor, temporary
         return
@@ -461,8 +464,6 @@ def atomic_write_json(
             else windows_file(temporary, exclusive_create=True, delete=True)
         )
         with prepared as descriptor:
-            if transaction is None:
-                mark_for_deletion(descriptor)
             _write_text(descriptor, text)
             publish_locked(descriptor, temporary, path)
         return

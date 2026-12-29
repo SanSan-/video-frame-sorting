@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import shutil
 from pathlib import Path
 
@@ -872,3 +873,57 @@ def test_metadata_cannot_be_replaced_until_commit(
     assert incoming.read_bytes() == b'{"algorithm_version":"undo-v1"}'
     assert plan.metadata_path.read_bytes() == previous
     assert preview_rename(frame_directory, plan.csv_path).plan_id == plan.plan_id
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Уведомления каталога Windows")
+@pytest.mark.parametrize("api", ["cli", "web"])
+@pytest.mark.parametrize("change", ["time", "name", "reverted_time"])
+def test_jpeg_update_during_history_poll(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, api: str, change: str,
+) -> None:
+    import logging
+    from contextlib import contextmanager
+
+    from frame_sorter import cli
+    from tests.test_web_app import _web_action
+
+    folder = frame_directory
+    apply_rename(folder, analyze_folder(folder).csv_path)
+    plan = analyze_folder(folder)
+    frame = min(folder.glob("*.jpg"))
+    watch = io_utils.watch_directory
+    changes = []
+
+    def artifacts():
+        return [(p.stat().st_ino, p.read_bytes()) for p in (plan.csv_path, plan.metadata_path)]
+
+    def run():
+        if api == "web":
+            return _web_action(folder, "analyze")
+        return cli.main(["analyze", "--folder", str(folder)])
+
+    @contextmanager
+    def observe(path, **options):
+        with watch(path, **options) as poll:
+            def check():
+                if path == folder / io_utils.STATE_DIRECTORY_NAME and not changes:
+                    changes.append(frame)
+                    if change == "name":
+                        shutil.copyfile(frame, folder / "new_00099.jpg")
+                    else:
+                        stamp = frame.stat().st_mtime_ns
+                        os.utime(frame, ns=(stamp, stamp + 1_000_000_000))
+                        if change == "reverted_time":
+                            os.utime(frame, ns=(stamp, stamp))
+                return poll()
+            yield check
+
+    before = artifacts()
+    monkeypatch.setattr(cli, "setup_logging", lambda: logging.getLogger(__name__))
+    with monkeypatch.context() as patch:
+        patch.setattr(io_utils, "watch_directory", observe)
+        assert run() == ("failed" if api == "web" else 1)
+    assert changes == [frame]
+    assert artifacts() == before
+    assert run() == ("completed" if api == "web" else 0)
+    preview_rename(folder, plan.csv_path)

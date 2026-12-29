@@ -1271,7 +1271,8 @@ def test_interrupted_undo_write_cleans_only_owned_files(
                 foreign = temporary.with_suffix(".чужой.tmp")
                 foreign.write_bytes(b"other")
                 if blocked and os.name == "nt":
-                    readers.enter_context(temporary.open("rb"))
+                    # Удерживаем открытый объект даже при исключительном доступе Windows.
+                    readers.enter_context(os.fdopen(os.dup(descriptor), "rb"))
                 raise KeyboardInterrupt
         if stage == "descriptor":
             return stat(descriptor)
@@ -1287,10 +1288,15 @@ def test_interrupted_undo_write_cleans_only_owned_files(
 
         return write_undo_plan(*args, on_stage=register, **kwargs)
 
+    last_descriptor = None
+
     def interrupt_stage(file):
-        if isinstance(file, Path) and temporary is None and file.match(f".frame-sort-undo-*.{part}.*.tmp"):
-            with file.open("rb") as stream:
-                interrupt(stream.fileno())
+        nonlocal last_descriptor
+        if isinstance(file, int):
+            last_descriptor = file
+        elif temporary is None and file.match(f".frame-sort-undo-*.{part}.*.tmp"):
+            assert last_descriptor is not None
+            interrupt(last_descriptor)
         return identity(file)
 
     def deny_cleanup(path, **options):
