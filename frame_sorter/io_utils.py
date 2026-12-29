@@ -21,7 +21,7 @@ from PIL import Image
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.models import FrameEntry, FrameSequence
 from frame_sorter.windows_files import (
-    mark_for_deletion, read_lock, rename_prepared, watch_directory, watch_files, windows_file,
+    FileTransaction, mark_for_deletion, read_lock, rename_prepared, watch_directory, watch_files, windows_file,
 )
 
 FRAME_NAME_RE = re.compile(
@@ -449,14 +449,20 @@ def atomic_write_json(
     before_replace: Callable[[], None] | None = None,
     publish: PublishFile | None = None,
     publish_locked: Callable[[int, Path, Path], None] | None = None,
+    transaction: FileTransaction | None = None,
 ) -> None:
     """Атомарно записывает читаемый JSON как UTF-8 без BOM."""
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     if publish_locked is not None:
         # Имя может быть занято заново сразу после переноса. Не удаляем по пути.
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        with windows_file(temporary, exclusive_create=True, delete=True) as descriptor:
-            mark_for_deletion(descriptor)
+        prepared = (
+            transaction.open(temporary, create=True) if transaction
+            else windows_file(temporary, exclusive_create=True, delete=True)
+        )
+        with prepared as descriptor:
+            if transaction is None:
+                mark_for_deletion(descriptor)
             _write_text(descriptor, text)
             publish_locked(descriptor, temporary, path)
         return

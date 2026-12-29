@@ -286,3 +286,27 @@
     записанное значение `completed` ещё означает фазу `verifying`, а `rolled_back` — `rollback_sources`.
     При нуле или отсутствии признака действует записанный статус. До завершения восстановления
     приложение блокирует новые операции. Условия задают [REN-003 и REN-004](../../specs/rename-transactions/spec.md).
+
+28. **Остановка при смене фазы и подмена записи.**
+    В [проверках перезапуска](../../../tests/test_journal_restart.py)
+    `test_stopped_during_provisional_decision` прерывает процесс до и после сброса признака подтверждения.
+    Пока решение не принято, восстановление доступно. Тест `test_stop_before_phase_transfer`
+    проверяет восстановление по каталогу и по пути журнала, а `test_changed_phase_record_blocks_cleanup`
+    проверяет сохранность посторонней записи даже при совпадении её байтов с исходными.
+    Условия задают [REN-003 и REN-004](../../specs/rename-transactions/spec.md).
+
+29. **Ссылка на журнал и перенос одной части отмены.**
+    В [проверках истории](../../../tests/test_web_history_paths.py)
+    `test_link_to_history_file_blocks_strict_check` проверяет отказ при ссылке на сам файл.
+    `test_link_to_history_directory_allows_regular_records` проверяет доступ через ссылку на каталог
+    с обычными файлами по [REN-002](../../specs/rename-transactions/spec.md) и [WEB-002](../../specs/local-web-workflow/spec.md).
+    В [проверках анализа](../../../tests/test_analysis.py) `test_undo_arriving_as_metadata_only`
+    проверяет сохранность действующей отмены при совпадающем CSV, а `test_metadata_cannot_be_replaced_until_commit`
+    проверяет попытку замены JSON до завершения публикации по [ANA-005](../../specs/frame-analysis/spec.md).
+
+30. **Время окончания потока и несколько счётчиков в сводке.**
+    В [проверках видео](../../../tests/test_video_validation.py)
+    `test_mixed_audio_diagnostics_control_attempts_and_publication` проверяет обе очередности сообщений.
+    Если несовместимый поток закончился на 0,880 с при ожидаемой длительности 1 с, следующей пробы и MP4 нет.
+    При равной длительности и нулевых счётчиках ошибок следующая проба разрешена.
+    Отдельная ошибка чтения сохраняет приоритет по [VID-005](../../specs/video-rebuild/spec.md).

@@ -660,6 +660,17 @@ _READ_ERROR = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _STREAM_SUBJECT = re.compile(r"\b(?:file|track|stream)\b", re.IGNORECASE | re.ASCII)
+_END_WORD = re.compile(rf"\b{_STREAM_END}\b", re.IGNORECASE | re.ASCII)
+_UNEXPECTED = re.compile(r"\b(?:unexpected|abrupt|premature)(?:ly)?\b", re.IGNORECASE | re.ASCII)
+_TIME_VALUE = (
+    r"\s*(?P<time>(?:\d{1,12}:[0-5]\d:)?\d{1,18}(?:\.\d{1,24})?)"
+    r"(?:\s*(?P<unit>milliseconds?|ms|microseconds?|[uµμ]s|seconds?|secs?|s))?(?!\w|\.\d)"
+)
+_END_TIME = re.compile(r"\b(?:at|after)" + _TIME_VALUE, re.IGNORECASE | re.ASCII)
+_EXPECTED_TIME = re.compile(
+    r"\b(?:expected|declared|advertised)(?:\s+(?:duration|end|length))?"
+    r"(?:\s+(?:of|at|is|was))?(?:\s*[:=])?" + _TIME_VALUE, re.IGNORECASE | re.ASCII,
+)
 _SHORT_INPUT = re.compile(
     r"\b(?:premature(?:ly)?|truncated|interrupted|too (?:early|soon|short)|"
     r"\d+(?:\s*[a-zµμ]+)?\s+(?:early|short)|"
@@ -698,7 +709,7 @@ _NO_ERRORS = re.compile(
     r"0+ (?:(?:decoding|read|reading) )?errors?",
     re.IGNORECASE | re.ASCII,
 )
-_PARENTHESIZED_ZERO = re.compile(rf"\(({_NO_ERRORS.pattern})\)", _NO_ERRORS.flags)
+_REPORT_GROUP = re.compile(r"\(([^()]+)\)")
 _REPORT_SEPARATOR = re.compile(r"[,;]| (?:with|and) ", re.IGNORECASE | re.ASCII)
 _INPUT_FILE_LABEL = re.compile(r"input file #\d+ \(<path>\):", re.IGNORECASE | re.ASCII)
 _FAILURE_WORD = re.compile(
@@ -733,6 +744,26 @@ def _summary_field(field: str) -> bool:
     return any(pattern.fullmatch(field) for pattern in (_READ_SUMMARY, _DECODE_SUMMARY, _NO_ERRORS))
 
 
+def _report_field(field: str) -> bool:
+    return bool(_READ_COUNTER.fullmatch(field)) or _summary_field(field)
+
+
+def _report_fields(report: str) -> list[str]:
+    """Выделяет группы счётчиков, сохраняя одиночные размеры пакетов и отсчёты кадров."""
+    fields: list[str] = []
+
+    def unpack(group: re.Match[str]) -> str:
+        parts = _REPORT_SEPARATOR.split(group[1])
+        if len(parts) == 1 and not _NO_ERRORS.fullmatch(parts[0]):
+            return group[0]
+        fields.extend(field.strip() for field in parts)
+        return " "
+
+    main = _REPORT_GROUP.sub(unpack, report)
+    fields.extend(" ".join(field.split()) for field in _REPORT_SEPARATOR.split(main) if field.strip())
+    return fields
+
+
 def _is_read_report(line: str) -> bool:
     """Принимает только целую сводку без ошибок, включая счётчики кадров и сэмплов."""
     report = _REPORT_PREFIX.sub("", line.strip(), count=1)
@@ -742,10 +773,41 @@ def _is_read_report(line: str) -> bool:
     # Любые другие слова, включая отрицание и ошибки, остаются для полной проверки.
     report = " ".join(_REPORT_MODIFIER.sub(" ", report).split())
     report = report.replace(" )", ")").replace("( ", "(")
-    report = _PARENTHESIZED_ZERO.sub(r", \1", report)
-    fields = [field.strip() for field in _REPORT_SEPARATOR.split(report.rstrip(".;"))]
-    return _summary_field(fields[0]) and all(
-        _READ_COUNTER.fullmatch(field) or _summary_field(field) for field in fields[1:]
+    fields = _report_fields(report.rstrip(".;"))
+    return any(map(_summary_field, fields)) and all(map(_report_field, fields))
+
+
+def _report_seconds(match: re.Match[str]) -> Fraction:
+    parts = match["time"].split(":")
+    value = Fraction(parts[-1])
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + value
+    unit = (match["unit"] or "s").casefold()
+    if unit.startswith(("ms", "milli")):
+        return value / 1000
+    if unit.startswith(("us", "μs", "micro")):
+        return value / 1_000_000
+    return value
+
+
+def _stream_interrupted(message: str) -> bool:
+    if not _STREAM_SUBJECT.search(message):
+        return False
+    if _SHORT_INPUT.search(message):
+        return True
+    if not _END_WORD.search(message):
+        return False
+    if _UNEXPECTED.search(message):
+        return True
+    expected = _EXPECTED_TIME.search(message)
+    if expected is None:
+        return False
+    limit = _report_seconds(expected)
+    # «expected end at ...» само содержит предлог at, но не фактическую позицию.
+    return any(
+        _report_seconds(position) < limit
+        for position in _END_TIME.finditer(message)
+        if not expected.start() <= position.start() < expected.end()
     )
 
 
@@ -760,7 +822,7 @@ def _failure_reason(stderr: str) -> _FailureReason:
         message = line.group()
         if _is_read_report(message):
             continue
-        if _INPUT_OPERATION.search(message) or (_STREAM_SUBJECT.search(message) and _SHORT_INPUT.search(message)):
+        if _INPUT_OPERATION.search(message) or _stream_interrupted(message):
             return _FailureReason.READ_ERROR
         if _independent_failure(stderr, *line.span()):
             independent_error = True

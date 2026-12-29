@@ -238,3 +238,64 @@ def protect_plan_peer(path: Path) -> Iterator[bool]:
         yield existed
     finally:
         _winapi.CloseHandle(handle)
+
+
+class FileTransaction:
+    """Удерживает проверенное имя NTFS до атомарной смены метаданных."""
+
+    def __init__(self, handle: int, commit: Callable[[int], int]) -> None:
+        self._handle = handle
+        self._commit = commit
+
+    @contextmanager
+    def open(self, path: Path, *, create: bool = False) -> Iterator[int]:
+        import _winapi
+        import ctypes
+        from ctypes import wintypes as w
+
+        acquire = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileTransactedW
+        acquire.argtypes = (
+            w.LPCWSTR, w.DWORD, w.DWORD, w.HANDLE, w.DWORD, w.DWORD, w.HANDLE, w.HANDLE, w.HANDLE, w.HANDLE,
+        )
+        acquire.restype = w.HANDLE
+        # DELETE позволяет снять только проверенную запись. Ссылку не разыменовываем.
+        access = _winapi.GENERIC_READ | 0x00010000
+        if create:
+            access |= _winapi.GENERIC_WRITE
+        handle = acquire(
+            str(path), access, 0, None, 1 if create else _winapi.OPEN_EXISTING,
+            0x00200000, None, self._handle, None, None,
+        )
+        if handle == w.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        with _descriptor(handle, os.O_RDWR if create else os.O_RDONLY) as fd:
+            yield fd
+
+    def commit(self) -> None:
+        import ctypes
+
+        if not self._commit(self._handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+@contextmanager
+def file_transaction() -> Iterator[FileTransaction]:
+    """Закрытие последнего дескриптора без подтверждения отменяет все изменения."""
+    import _winapi
+    import ctypes
+    from ctypes import wintypes as w
+
+    manager = ctypes.WinDLL("KtmW32", use_last_error=True)
+    create = manager.CreateTransaction
+    create.argtypes = (w.HANDLE, w.HANDLE, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.LPCWSTR)
+    create.restype = w.HANDLE
+    commit = manager.CommitTransaction
+    commit.argtypes = (w.HANDLE,)
+    commit.restype = w.BOOL
+    handle = create(None, None, 0, 0, 0, 0, None)
+    if handle == w.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield FileTransaction(handle, commit)
+    finally:
+        _winapi.CloseHandle(handle)

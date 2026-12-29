@@ -607,7 +607,7 @@ def test_both_plan_replacements_hold_neighbor_until_commit(
     install = io_utils.install_prepared
 
     def try_move(fd, source, target, *, replace):
-        assert replace is existing
+        assert replace is (target == csv_path and existing)
         if target in peer:
             with pytest.raises(PermissionError):
                 io_utils.os.replace(incoming, peer[target])
@@ -744,6 +744,11 @@ def test_publish_same_open_object(
                 foreign.rename(source)
             except PermissionError:
                 pass
+            except FileNotFoundError:
+                # Подготовленная в файловой транзакции запись пока не видна снаружи.
+                assert part == "metadata_path" and existing
+                with pytest.raises(OSError):
+                    foreign.rename(source)
         install(fd, source, dest, replace=replace)
 
     with monkeypatch.context() as patch:
@@ -756,3 +761,114 @@ def test_publish_same_open_object(
     repeated = analyze_folder(folder)
     preview_rename(folder, repeated.csv_path)
     apply_rename(folder, repeated.csv_path)
+
+
+@pytest.mark.skipif(io_utils.os.name != "nt", reason="Перенос метаданных Windows")
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("offset", [0, 8])
+def test_undo_arriving_as_metadata_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool, offset: int,
+) -> None:
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    for i in range(3):
+        Image.new("RGB", (32, 32), (12, 34 + 33 * i, 56)).save(folder / f"cam_{i + offset:02d}.jpg")
+    original = content_hashes(folder)
+    undo = apply_rename(folder, analyze_folder(folder).csv_path).undo_csv_path
+    assert (content_hashes(folder) == original) == (offset == 0)
+    plan = analyze_folder(folder)
+    csv_path, target = plan.csv_path, plan.metadata_path
+    assert csv_path.read_bytes() == undo.read_bytes()
+    undo.unlink()
+    if not existing:
+        target.unlink()
+    incoming = io_utils.metadata_path_for(undo)
+    expected = incoming.read_bytes()
+    install = io_utils.install_prepared
+    verified = []
+
+    reserve = analysis._reserve_metadata
+
+    def move_metadata():
+        incoming.replace(target)
+        verified.append(preview_rename(folder, csv_path))
+
+    def before_reservation(transaction, path):
+        move_metadata()
+        reserve(transaction, path)
+
+    def insert_undo(descriptor, temporary, path, *, replace):
+        if path == target and not existing:
+            move_metadata()
+        install(descriptor, temporary, path, replace=replace)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(analysis, "_reserve_metadata", before_reservation)
+        patch.setattr(io_utils, "install_prepared", insert_undo)
+        with pytest.raises(ValidationError):
+            analyze_folder(folder)
+
+    assert verified == [preview_rename(folder, csv_path)]
+    assert target.read_bytes() == expected
+    assert not list(folder.glob(".*.tmp*"))
+    apply_rename(folder, csv_path)
+    assert content_hashes(folder) == original
+    target.rename(folder / "saved.json")
+    retry = analyze_folder(folder)
+    assert preview_rename(folder, csv_path).plan_id == retry.plan_id
+
+
+@pytest.mark.skipif(io_utils.os.name != "nt", reason="Перенос метаданных Windows")
+def test_failed_metadata_transfer_keeps_previous_plan(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = analyze_folder(frame_directory)
+    before = plan.metadata_path.read_bytes()
+    install = io_utils.install_prepared
+
+    def fail_metadata(descriptor, temporary, path, *, replace):
+        if path == plan.metadata_path:
+            raise OSError("Ошибка переноса метаданных")
+        install(descriptor, temporary, path, replace=replace)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(io_utils, "install_prepared", fail_metadata)
+        with pytest.raises(ValidationError):
+            analyze_folder(frame_directory)
+    assert plan.metadata_path.read_bytes() == before
+    assert not list(frame_directory.glob(".*.tmp*"))
+    assert preview_rename(frame_directory, plan.csv_path).plan_id == plan.plan_id
+
+
+@pytest.mark.skipif(io_utils.os.name != "nt", reason="Резервирование имени в NTFS")
+@pytest.mark.parametrize("abort", [True, False])
+def test_metadata_cannot_be_replaced_until_commit(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, abort: bool,
+) -> None:
+    plan = analyze_folder(frame_directory)
+    previous = plan.metadata_path.read_bytes()
+    incoming = frame_directory / "incoming.json"
+    incoming.write_bytes(b'{"algorithm_version":"undo-v1"}')
+    confirm = analysis.FileTransaction.commit
+    blocked = []
+
+    def compete(transaction):
+        assert plan.metadata_path.exists()
+        with pytest.raises(OSError):
+            incoming.replace(plan.metadata_path)
+        blocked.append(True)
+        if abort:
+            raise OSError("Прервано перед подтверждением")
+        confirm(transaction)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(analysis.FileTransaction, "commit", compete)
+        if abort:
+            with pytest.raises(ValidationError):
+                analyze_folder(frame_directory)
+        else:
+            analyze_folder(frame_directory)
+    assert blocked == [True]
+    assert incoming.read_bytes() == b'{"algorithm_version":"undo-v1"}'
+    assert plan.metadata_path.read_bytes() == previous
+    assert preview_rename(frame_directory, plan.csv_path).plan_id == plan.plan_id

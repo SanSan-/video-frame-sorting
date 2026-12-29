@@ -39,7 +39,7 @@ from frame_sorter.models import (
     DuplicateMatch,
     FrameSequence,
 )
-from frame_sorter.windows_files import protect_plan_peer
+from frame_sorter.windows_files import FileTransaction, file_transaction, mark_for_deletion, protect_plan_peer
 
 ALGORITHM_VERSION = "local-return-v3"
 DEFAULT_PLAN_NAME = "frame-sort-plan.csv"
@@ -470,6 +470,7 @@ def _publish_plan(
     def publish_metadata(fd: int | None, temporary: Path, target: Path) -> None:
         _publish_plan_file(
             sequence.folder, csv_path, fd, temporary, target, expected_csv=(csv_info, csv_digest),
+            transaction=transaction,
         )
 
     atomic_write_text(csv_path, csv_text, publish=publish_csv)
@@ -507,12 +508,21 @@ def _publish_plan(
             for match in matches
         ],
     }
-    atomic_write_json(metadata_path, metadata, publish=publish_metadata)
+    replacing = os.name == "nt" and metadata_path.exists()
+    try:
+        with file_transaction() if replacing else nullcontext(None) as transaction:
+            if transaction is None:
+                atomic_write_json(metadata_path, metadata, publish=publish_metadata)
+            else:
+                atomic_write_json(metadata_path, metadata, publish_locked=publish_metadata, transaction=transaction)
+    except OSError as exc:
+        raise ValidationError(f"Недоступна атомарная запись метаданных {metadata_path}: {exc}") from exc
 
 
 def _publish_plan_file(
     folder: Path, csv_path: Path, fd: int | None, temporary: Path, target: Path, *,
     expected_csv: tuple[os.stat_result, str] | None = None,
+    transaction: FileTransaction | None = None,
 ) -> None:
     """Проверяет назначение после записи и удерживает соседнее имя до публикации."""
     peer = metadata_path_for(csv_path) if target == csv_path else csv_path
@@ -527,9 +537,23 @@ def _publish_plan_file(
                 info, digest = expected_csv
                 if not os.path.samestat(info, csv_path.lstat()) or file_sha256(csv_path) != digest:
                     raise ValidationError("Перед записью метаданных CSV изменился.")
-            io_utils.install_prepared(fd, temporary, target, replace=target.exists())
+            if transaction is not None:
+                _reserve_metadata(transaction, target)
+            io_utils.install_prepared(fd, temporary, target, replace=target == csv_path and target.exists())
+            if transaction is not None:
+                transaction.commit()
     except OSError as exc:
         raise ValidationError(f"Не удалось опубликовать план {target}: {exc}") from exc
+
+
+def _reserve_metadata(transaction: FileTransaction, target: Path) -> None:
+    """Снимает старую запись внутри транзакции, пока внешнему процессу недоступна замена."""
+    with transaction.open(target) as descriptor:
+        if target.is_symlink():
+            raise ValidationError("Путь метаданных не должен быть символьной ссылкой.")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            _reject_undo_metadata(stream.read())
+        mark_for_deletion(descriptor)
 
 
 def _require_plan_destination(folder: Path, csv_path: Path) -> None:
@@ -576,8 +600,15 @@ def _check_plan_pair(path: Path) -> None:
     if re.fullmatch(r"frame-sort-undo-[0-9a-f]{32}\.csv", path.name, re.IGNORECASE):
         raise ValidationError("Имя зарезервировано для обратного плана.")
     try:
-        data = json.loads(meta.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError, RecursionError):
+        _reject_undo_metadata(meta.read_bytes())
+    except FileNotFoundError:
+        return
+
+
+def _reject_undo_metadata(contents: bytes) -> None:
+    try:
+        data = json.loads(contents.decode("utf-8"))
+    except (ValueError, RecursionError):
         # Повреждённые метаданные обычного плана допускают повторный анализ.
         return
     if isinstance(data, dict) and data.get("algorithm_version") == UNDO_VERSION:

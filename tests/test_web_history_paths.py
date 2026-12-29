@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import shutil
 from pathlib import Path
 
@@ -265,3 +266,68 @@ def test_history_changed_during_copy_validation(
             folder, None, None, undo_csv=renamed.undo_csv_path, expected=expected, emit_event=lambda event: None,
         )
     assert len(copies) == 1 and not copies[0].exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Защита файлов истории Windows")
+@pytest.mark.parametrize("earlier", [False, True])
+@pytest.mark.parametrize("action", ["sort", "undo", "rebuild", "web"])
+def test_link_to_history_file_blocks_strict_check(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, action: str, earlier: bool,
+) -> None:
+    from frame_sorter import service
+
+    folder = frame_directory
+    result = apply_rename(folder, analyze_folder(folder).csv_path)
+    journal = result.journal_path
+    if earlier:
+        apply_rename(folder, result.undo_csv_path)
+        result = apply_rename(folder, analyze_folder(folder).csv_path)
+    plan = analyze_folder(folder).csv_path if action == "sort" else result.undo_csv_path
+    physical = journal.rename(folder.parent / "history.json")
+    journal.symlink_to(physical)
+    before = _transaction_files(folder)
+    snapshots = []
+    capture = service._capture_frames
+
+    def record_copy(*args):
+        copied = capture(*args)
+        snapshots.append(copied.folder)
+        return copied
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_capture_frames", record_copy)
+        patch.setattr(service, "rebuild_sequence", lambda *args: pytest.fail("Запущен кодировщик"))
+        patch.setattr(cli, "setup_logging", lambda: logging.getLogger("history"))
+        if action == "web":
+            assert _web_action(folder, "rebuild") == "failed"
+        elif action == "rebuild":
+            expected = PlanExpectation("undo", result.transaction_id)
+            with pytest.raises(ValidationError, match="истори"):
+                rebuild_sorted_video(
+                    folder, None, None, undo_csv=plan, expected=expected,
+                    emit_event=lambda event: None,
+                )
+        else:
+            for command, operation in (("preview", preview_rename), ("apply", apply_rename)):
+                with pytest.raises(ValidationError, match="истори"):
+                    operation(folder, plan)
+                assert cli.main([command, "--folder", str(folder), "--csv", str(plan)]) == 1
+
+    assert journal.is_symlink() and _transaction_files(folder) == before
+    assert not snapshots and not folder.with_name(folder.name + "_sorted.mp4").exists()
+    journal.unlink()
+    physical.rename(journal)
+    preview_rename(folder, plan)
+    apply_rename(folder, plan)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Каталог истории Windows")
+def test_link_to_history_directory_allows_regular_records(frame_directory: Path) -> None:
+    folder = frame_directory
+    result = apply_rename(folder, analyze_folder(folder).csv_path)
+    state = result.journal_path.parent
+    actual = state.rename(folder.parent / "history")
+    state.symlink_to(actual, target_is_directory=True)
+    preview_rename(folder, result.undo_csv_path)
+    restored = apply_rename(folder, result.undo_csv_path)
+    assert restored.journal_path.parent.samefile(actual)

@@ -39,6 +39,10 @@ py -3.14 -m venv .venv
 путь к выбранному CSV. Для нового плана нельзя использовать `.frame-sort-state`, зарезервированные
 имена и обратные пары по [ANA-005](../../frame-analysis/spec.md).
 
+CSV и JSON публикуются последовательно. В Windows для замены существующего JSON нужна поддержка
+файловых транзакций NTFS (TxF) на томе назначения. Если том её не поддерживает, укажите через
+`--output` новый путь, по которому свободны и CSV, и соседний файл `.meta.json`.
+
 ```powershell
 $frames = "<frames-directory>"
 $plan = Join-Path $frames "frame-sort-plan.csv"

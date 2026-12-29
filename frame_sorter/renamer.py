@@ -10,6 +10,7 @@ import mmap
 import ntpath
 import os
 import re
+import stat
 import uuid
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -18,7 +19,7 @@ from typing import Any, Callable, Iterator, NoReturn
 
 from filelock import FileLock, Timeout
 
-from frame_sorter import io_utils
+from frame_sorter import journal_transfer
 from frame_sorter.analysis import ALGORITHM_VERSION, sort_plan_id
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.io_utils import (
@@ -104,6 +105,9 @@ def _protect_history(folder: Path, locks: ExitStack) -> None:
     try:
         for journal in transaction_journals(folder):
             locks.enter_context(read_lock(journal))
+            # Блокировка точки повторного разбора не удерживает цель чтения.
+            if journal.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValidationError("Нельзя защитить файл истории по ссылке. Верните обычный журнал.")
     except OSError as exc:
         raise ValidationError(f"Недоступна история переименований при проверке плана: {exc}") from exc
 
@@ -154,18 +158,24 @@ def recover_transaction(folder: str | Path, journal_path: str | Path | None = No
     try:
         with lock:
             journal = _find_recovery_journal(root, selected)
-            data = _read_json(journal)
-            status = data.get("status")
-            if status in ("completed", "rolled_back"):
-                raise TransactionError(f"Транзакция уже завершена: {journal}")
-            _validate_rollback_phase(status)
-            if journal.name != f"transaction-{data.get('transaction_id')}.json":
-                raise TransactionError("Идентификатор транзакции не соответствует журналу.")
-            entries = _journal_entries(root, data)
-            _rollback_transaction(root, journal, data, entries, status, recovered=True)
+            data, entries = _recovery_data(root, journal)
+            if journal_transfer.resume(journal):
+                data, entries = _recovery_data(root, journal)
+            _rollback_transaction(root, journal, data, entries, data["status"], recovered=True)
             return journal
     except Timeout as exc:
         raise TransactionError(f"Каталог уже занят другим процессом: {root}") from exc
+
+
+def _recovery_data(root: Path, journal: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    data = _read_json(journal)
+    status = data.get("status")
+    if status in ("completed", "rolled_back"):
+        raise TransactionError(f"Транзакция уже завершена: {journal}")
+    _validate_rollback_phase(status)
+    if journal.name != f"transaction-{data.get('transaction_id')}.json":
+        raise TransactionError("Идентификатор транзакции не соответствует журналу.")
+    return data, _journal_entries(root, data)
 
 
 def _apply_locked(
@@ -321,7 +331,7 @@ def _publish_undo_pair(
     def prepare_undo_file(temporary: Path, destination: Path) -> None:
         # После аварийной остановки до регистрации имя известно, но удалять файл ещё нельзя.
         journal.setdefault("undo_stages", {})[destination.name] = temporary.name
-        atomic_write_json(journal_path, journal)
+        atomic_write_json(journal_path, journal, publish=journal_transfer.install)
 
     def record_undo_file(temporary: Path, destination: Path, descriptor: int) -> None:
         owned = journal.setdefault("undo_files", {})
@@ -332,7 +342,7 @@ def _publish_undo_pair(
         if _file_identity(temporary) != identity:
             raise TransactionError("Временный файл обратного плана подменён.")
         owned[destination.name] = identity
-        atomic_write_json(journal_path, journal)
+        atomic_write_json(journal_path, journal, publish=journal_transfer.install)
 
     def verify_undo_file(path: Path, text: str) -> None:
         if os.name == "nt":
@@ -399,7 +409,7 @@ def _stage_completion(ready: int, temporary: Path, target: Path, journal: dict[s
         "name": temporary.name, "identity": _file_identity(ready),
         "sha256": hashlib.sha256(expected).hexdigest(),
     }
-    atomic_write_json(target, journal)
+    atomic_write_json(target, journal, publish=journal_transfer.install)
     return offset
 
 
@@ -471,7 +481,7 @@ def _rollback_after_failure(
 
 def _write_journal_best_effort(path: Path, journal: dict[str, Any]) -> None:
     try:
-        atomic_write_json(path, journal)
+        atomic_write_json(path, journal, publish=journal_transfer.install)
     except Exception:
         return
 
@@ -1039,7 +1049,7 @@ def _publish_rollback(
     """Остановка до проверки остатков оставляет читаемую фазу восстановления."""
     if descriptor is None:
         raise TransactionError("Для подтверждения отката нужен защищённый журнал.")
-    io_utils.install_prepared(descriptor, temporary, path)
+    journal_transfer.install(descriptor, temporary, path)
     with mmap.mmap(descriptor, 0) as data:
         pending = b'"rollback_sources"'
         prefix = b'\n  "status": '
@@ -1059,28 +1069,26 @@ def _confirm_status(
     if marker < 0 or data[marker + len(key)] != ord("1"):
         raise TransactionError("В журнале нет признака незавершённой записи.")
     target = slice(offset, offset + len(status))
+    # Пока идёт хотя бы одна проверка, на диске остаётся сама фаза восстановления.
+    # Сброс признака без финального статуса не открывает доступ к каталогу.
     previous = data[target]
-    # Предварительное решение не меняет ни одного байта общего отображения.
-    with mmap.mmap(descriptor, 0, access=mmap.ACCESS_COPY) as candidate:
-        candidate[target] = status
-        verify()
-        data[target] = candidate[target]
+    verify()
     try:
-        verify()
         data.flush()
         os.fsync(descriptor)
         verify()
-        # Один байт фиксирует решение. До этой точки даже после аварийного закрытия
-        # дескриптора читатель продолжает восстановление по прежней фазе.
         data[marker + len(key)] = ord("0")
-        # До открытия журнала читателям проверяем и сам переход, и сброс записи.
         verify()
         data.flush()
         os.fsync(descriptor)
         verify()
+        # Последняя успешная сверка принимает решение под исключительным доступом.
+        data[target] = status
+        data.flush()
+        os.fsync(descriptor)
     except (Exception, KeyboardInterrupt):
-        data[marker + len(key)] = ord("1")
         data[target] = previous
+        data[marker + len(key)] = ord("1")
         data.flush()
         os.fsync(descriptor)
         raise
@@ -1151,7 +1159,7 @@ def _record_conflict(final: Path, journal_path: Path, journal: dict[str, Any]) -
         raise TransactionError(f"Не подтверждена принадлежность файла обратного плана: {final.name}")
     if other != owner:
         updated = {**conflicts, final.name: other}
-        atomic_write_json(journal_path, {**journal, "undo_conflicts": updated})
+        atomic_write_json(journal_path, {**journal, "undo_conflicts": updated}, publish=journal_transfer.install)
         journal["undo_conflicts"] = updated
 
 
@@ -1534,7 +1542,7 @@ def _find_recovery_journal(folder: Path, selected: Path | None) -> Path:
 def _set_status(
     path: Path, journal: dict[str, Any], status: str,
 ) -> None:
-    atomic_write_json(path, {**journal, "status": status})
+    atomic_write_json(path, {**journal, "status": status}, publish=journal_transfer.install)
     journal["status"] = status
 
 
