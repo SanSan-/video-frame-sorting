@@ -2,9 +2,30 @@
 
 import os
 import struct
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
+
+
+def file_access_boundary_ns() -> int:
+    """Начало нового такта файлового времени Windows после предыдущих обращений."""
+    import ctypes
+
+    clock = ctypes.WinDLL("kernel32").GetSystemTimeAsFileTime
+    clock.argtypes = (ctypes.POINTER(ctypes.c_ulonglong),)
+    clock.restype = None
+    value = ctypes.c_ulonglong()
+    clock(ctypes.byref(value))
+    previous = value.value
+    deadline = time.monotonic() + 1
+    while value.value == previous and time.monotonic() < deadline:
+        time.sleep(0.001)
+        clock(ctypes.byref(value))
+    if value.value <= previous:
+        raise OSError("Не удалось определить начало проверки истории.")
+    # FILETIME отсчитывает интервалы по 100 нс с 1601 года.
+    return (value.value - 116444736000000000) * 100
 
 
 @contextmanager

@@ -48,6 +48,7 @@ from frame_sorter.io_utils import (
 )
 from frame_sorter.models import AnalysisSettings, FrameSequence, RenamePreview, RenameResult
 from frame_sorter.windows_files import (
+    file_access_boundary_ns,
     mark_for_deletion,
     read_lock,
     publish_verified_journal,
@@ -84,14 +85,12 @@ def _watch_plan(folder: Path, hold: ExitStack | None = None) -> Iterator[None]:
     state = folder / STATE_DIRECTORY_NAME
     with ExitStack() as watches:
         try:
-            # Открытие основного имени до подписки отделяет отложенное обновление
-            # атрибутов жёсткой ссылки от событий текущей операции.
-            protected = _protect_history(folder, hold if hold is not None else watches)
             frames = watches.enter_context(watch_jpegs(folder, include_history=True))
             history = watches.enter_context(watch_directory(state)) if state.is_dir() else None
+            protected = _protect_history(folder, hold if hold is not None else watches)
         except OSError as exc:
             raise ValidationError(f"Не удалось установить наблюдение при проверке плана: {exc}") from exc
-        # Проверяем и промежуток между перечислением файлов и началом наблюдения.
+        # Проверяем состав повторно под защитой всех открытых записей.
         if os.name == "nt" and protected != {p.name for p in transaction_journals(folder)}:
             raise ValidationError("Перед проверкой изменилась история переименований.")
         try:
@@ -102,16 +101,29 @@ def _watch_plan(folder: Path, hold: ExitStack | None = None) -> Iterator[None]:
             raise ValidationError("Во время проверки изменились JPEG или история переименований.")
 
 
+def _check_history_access(journal: Path, boundary: int) -> None:
+    """Закрытие отображения до блокировки может не изменить время записи."""
+    info = journal.lstat()
+    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValidationError("Нельзя защитить файл истории по ссылке. Верните обычный журнал.")
+    if info.st_atime_ns >= boundary:
+        raise ValidationError("При открытии истории обнаружено обращение к журналу.")
+    # На томе без сигнала доступа прежние байты не доказывают отсутствие записи.
+    with journal.open("rb") as stream:
+        stream.read(1)
+    if journal.stat().st_atime_ns < boundary:
+        raise ValidationError("Не удалось подтвердить время доступа к истории.")
+
+
 def _protect_history(folder: Path, locks: ExitStack) -> set[str]:
     if os.name != "nt":
         return set()
     try:
+        boundary = file_access_boundary_ns()
         journals = transaction_journals(folder)
         for journal in journals:
             locks.enter_context(read_lock(journal))
-            # Блокировка точки повторного разбора не удерживает цель чтения.
-            if journal.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ValidationError("Нельзя защитить файл истории по ссылке. Верните обычный журнал.")
+            _check_history_access(journal, boundary)
         return {p.name for p in journals}
     except OSError as exc:
         raise ValidationError(f"Недоступна история переименований при проверке плана: {exc}") from exc
@@ -1028,6 +1040,8 @@ def _rollback_transaction(
 
 def _check_restored(folder: Path, path: Path, journal: dict[str, Any]) -> None:
     """Повторная проверка не удаляет файлы, появившиеся после очистки."""
+    if journal_transfer.registration_present(path):
+        raise TransactionError("Повторно занято имя регистрации переноса журнала.")
     if _journal_stages(path):
         raise TransactionError("Повторно занято имя временного журнала.")
     transaction = journal["transaction_id"]

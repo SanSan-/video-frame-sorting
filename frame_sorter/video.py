@@ -668,7 +668,8 @@ _TIME_VALUE = (
 )
 _DURATION_LABEL = r"(?:expected|declared|advertised)"
 _REPORT_TIME = re.compile(
-    rf"\b(?:(?P<expected>{_DURATION_LABEL})(?:\s+(?:duration|end|length))?"
+    rf"\b(?:(?P<expected>{_DURATION_LABEL})(?:\s+(?:stream|track|file))?"
+    r"(?:\s+(?:duration|end|length))?"
     r"(?:\s+(?:of|at|is|was))?(?:\s*[:=])?|at|after)" + _TIME_VALUE, re.IGNORECASE | re.ASCII,
 )
 _DURATION_CONTINUATION = re.compile(
@@ -691,8 +692,9 @@ _INPUT_OPERATION = re.compile(
 _SIZE = r"\d+ (?:bytes?|[kmgt]i?b)"
 _BYTE_COUNT = rf"(?: \({_SIZE}\))?"
 _PACKETS = rf"\d+ packets?{_BYTE_COUNT}"
+_LOG_SOURCE = re.compile(r"\[[\w#/.:,-]+(?: @ [0-9a-fx]+)?\]", re.IGNORECASE | re.ASCII)
 _REPORT_PREFIX = re.compile(
-    r"^(?:\[[\w#/.:,-]+(?: @ [0-9a-fx]+)?\]\s+)?"
+    rf"^(?:{_LOG_SOURCE.pattern}\s+)?"
     r"(?:input stream #\d+:\d+(?: \(\w+\))?:\s+|total:\s+|statistics:\s+)?",
     re.IGNORECASE | re.ASCII,
 )
@@ -714,8 +716,9 @@ _NO_ERRORS = re.compile(
     rf"0+ {_ERROR_LABEL}|{_ERROR_LABEL} ?[:=] ?0+",
     re.IGNORECASE | re.ASCII,
 )
-_REPORT_GROUP = re.compile(r"\(([^()]+)\)")
-_REPORT_SEPARATOR = re.compile(r"[,;]| (?:with|and) ", re.IGNORECASE | re.ASCII)
+_INLINE_FIELDS = re.compile(rf"\(([^()]+)\)(?= {_READ_ACTION}\b)", re.IGNORECASE | re.ASCII)
+_REPORT_SEPARATOR = re.compile(r"[,;()]|\.(?!\d)| (?:with|and) | ", re.IGNORECASE | re.ASCII)
+_REPORT_FIELDS = (_READ_SUMMARY, _DECODE_SUMMARY, _NO_ERRORS, _READ_COUNTER)
 _INPUT_FILE_LABEL = re.compile(r"input file #\d+ \(<path>\):", re.IGNORECASE | re.ASCII)
 _FAILURE_WORD = re.compile(
     r"\b(?:error|errors|fail|failed|failure|cannot|can't|could not|unable|invalid|corrupt|corrupted|"
@@ -745,28 +748,31 @@ def _independent_failure(stderr: str, start: int, end: int) -> bool:
     return False
 
 
-def _summary_field(field: str) -> bool:
-    return any(pattern.fullmatch(field) for pattern in (_READ_SUMMARY, _DECODE_SUMMARY, _NO_ERRORS))
+def _report_field(report: str, offset: int) -> re.Match[str] | None:
+    for pattern in _REPORT_FIELDS:
+        field = pattern.match(report, offset)
+        if field:
+            return field
+    return None
 
 
-def _report_field(field: str) -> bool:
-    return bool(_READ_COUNTER.fullmatch(field)) or _summary_field(field)
-
-
-def _report_fields(report: str) -> list[str]:
-    """Выделяет группы счётчиков, сохраняя одиночные размеры пакетов и отсчёты кадров."""
-    fields: list[str] = []
-
-    def unpack(group: re.Match[str]) -> str:
-        parts = _REPORT_SEPARATOR.split(group[1])
-        if len(parts) == 1 and not _NO_ERRORS.fullmatch(parts[0]):
-            return group[0]
-        fields.extend(field.strip() for field in parts)
-        return " "
-
-    main = _REPORT_GROUP.sub(unpack, report)
-    fields.extend(" ".join(field.split()) for field in _REPORT_SEPARATOR.split(main) if field.strip())
-    return fields
+def _valid_report_fields(report: str) -> bool:
+    """Читает поля целиком, не отделяя значение от подписи и не пропуская остаток."""
+    summary = False
+    offset = 0
+    while offset < len(report):
+        separator = _REPORT_SEPARATOR.match(report, offset)
+        if separator:
+            offset = separator.end()
+            continue
+        field = _report_field(report, offset)
+        if not field:
+            return False
+        offset = field.end()
+        if offset < len(report) and not _REPORT_SEPARATOR.match(report, offset):
+            return False
+        summary |= field.re is not _READ_COUNTER
+    return summary
 
 
 def _is_read_report(line: str) -> bool:
@@ -778,8 +784,9 @@ def _is_read_report(line: str) -> bool:
     # Любые другие слова, включая отрицание и ошибки, остаются для полной проверки.
     report = " ".join(_REPORT_MODIFIER.sub(" ", report).split())
     report = report.replace(" )", ")").replace("( ", "(")
-    fields = _report_fields(report.rstrip(".;"))
-    return any(map(_summary_field, fields)) and all(map(_report_field, fields))
+    # В «3 packets (3 KiB, 0 errors) were read» группа разделяет части одной фразы.
+    report = _INLINE_FIELDS.sub(lambda m: "" if _valid_report_fields(m[1]) else m[0], report)
+    return _valid_report_fields(" ".join(report.split()))
 
 
 def _report_seconds(match: re.Match[str]) -> Fraction:
@@ -821,6 +828,22 @@ def _stream_interrupted(message: str) -> bool:
     return any(_short_duration(report) for report in message.split(";"))
 
 
+def _duration_reports(stderr: str) -> str:
+    """Повторный префикс того же источника не прерывает показания длительности."""
+    previous = None
+    lines = []
+    for line in stderr.splitlines(keepends=True):
+        content = line.lstrip(" \t")
+        match = _LOG_SOURCE.match(content)
+        source = match.group() if match else None
+        if match and source == previous:
+            line = content[match.end():]
+        lines.append(line)
+        previous = source
+    reports = _REPORT_TIME.sub(lambda m: " ".join(m.group().split()), "".join(lines))
+    return _DURATION_CONTINUATION.sub(" ", reports)
+
+
 def _failure_reason(stderr: str) -> _FailureReason:
     """Сбой чтения важнее несовместимости независимо от порядка сообщений."""
     if _READ_ERROR.search(stderr):
@@ -828,8 +851,7 @@ def _failure_reason(stderr: str) -> _FailureReason:
     # Сохраняем границы самостоятельных сводок. Переносы внутри показаний времени
     # и перед продолжением одного сообщения не должны разрывать пару.
     if _END_WORD.search(stderr):
-        stderr = _REPORT_TIME.sub(lambda m: " ".join(m.group().split()), stderr)
-        stderr = _DURATION_CONTINUATION.sub(" ", stderr)
+        stderr = _duration_reports(stderr)
     independent_error = False
     # При уровне error сообщение о чтении нельзя списывать на несовместимость
     # кодека. Нейтральная статистика должна занимать всю строку.

@@ -1299,7 +1299,9 @@ def test_invalid_journal_confirmation_blocks_operations(tmp_path: Path, flag) ->
 
 @pytest.mark.skipif(os.name != "nt", reason="Наблюдение за файловой системой Windows")
 @pytest.mark.parametrize("route", ["automatic", "folder", "journal"])
-@pytest.mark.parametrize("part", ["journal", "frame", "csv", "stage"])
+@pytest.mark.parametrize("part", [
+    "journal", "frame", "csv", "stage", "receipt", "receipt-before", "link-before",
+])
 def test_reoccupation_inside_final_rollback_check(
     frame_directory: Path, monkeypatch: pytest.MonkeyPatch, route: str, part: str,
 ) -> None:
@@ -1315,6 +1317,17 @@ def test_reoccupation_inside_final_rollback_check(
         raise OSError("Остановлено перед подтверждением")
 
     def intercept(fd, temporary, path, **options):
+        receipt = path.with_name(f".{path.name}.transfer")
+        install = renamer.journal_transfer.install
+
+        def occupy_before_watch(*args):
+            install(*args)
+            if part == "link-before":
+                receipt.symlink_to(folder / "missing")
+            else:
+                receipt.write_bytes(b"foreign")
+            occupied.append(receipt)
+
         def observe(root, name, intended, owned):
             nonlocal passes
             if name.endswith(".meta.json"):
@@ -1323,6 +1336,7 @@ def test_reoccupation_inside_final_rollback_check(
                     csv = name.removesuffix(".meta.json") + ".csv"
                     target = {
                         "journal": temporary,
+                        "receipt": receipt,
                         "frame": root / f".frame-sort-{path.stem[12:]}-00000000.tmp",
                         "csv": root / csv,
                         "stage": root / intended[csv],
@@ -1333,7 +1347,10 @@ def test_reoccupation_inside_final_rollback_check(
             return stages(root, name, intended, owned)
 
         with monkeypatch.context() as patch:
-            patch.setattr(renamer, "_undo_stage_names", observe)
+            if part.endswith("-before"):
+                patch.setattr(renamer.journal_transfer, "install", occupy_before_watch)
+            else:
+                patch.setattr(renamer, "_undo_stage_names", observe)
             installed(fd, temporary, path, **options)
 
     with monkeypatch.context() as patch:
@@ -1347,12 +1364,18 @@ def test_reoccupation_inside_final_rollback_check(
             with pytest.raises(TransactionError):
                 recover_transaction(folder, journal if route == "journal" else None)
     target, = occupied
-    assert target.read_bytes() == b"foreign"
+    if part == "link-before":
+        assert target.is_symlink() and not target.exists()
+    else:
+        assert target.read_bytes() == b"foreign"
     assert _read(journal)["status"] == "rollback_sources"
     with pytest.raises(TransactionError):
         analyze_folder(folder)
+    with pytest.raises(TransactionError):
+        apply_rename(folder, plan)
+    assert content_hashes(folder) == original
     target.unlink()
-    recover_transaction(folder)
+    recover_transaction(folder, journal if route == "journal" else None)
     assert content_hashes(folder) == original
     assert _read(journal)["status"] == "rolled_back"
     preview_rename(folder, plan)

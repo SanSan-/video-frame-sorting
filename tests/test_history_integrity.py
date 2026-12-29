@@ -264,7 +264,7 @@ def test_history_directory_during_strict_check(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Наблюдение за каталогом в Windows")
-@pytest.mark.parametrize("change", ["directory", "earlier", "latest", "mapped_first", "mapped_last"])
+@pytest.mark.parametrize("change", ["directory", "earlier", "latest", "mapped_first", "mapped_last", "listing", "last"])
 def test_history_directory_during_web_copy(
     frame_directory: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
@@ -293,6 +293,8 @@ def test_history_directory_during_web_copy(
         copy(source, target)
         if not copies:
             copies.append(Path(target.name).parent)
+            if change in {"listing", "last"}:
+                return
             if change == "directory":
                 _swap_history(first.journal_path)
             elif change.startswith("mapped"):
@@ -302,9 +304,14 @@ def test_history_directory_during_web_copy(
                 _hold_reverted_write(handles, (first if change == "earlier" else latest).journal_path)
 
     with ExitStack() as handles, monkeypatch.context() as patch:
+        if change in {"listing", "last"}:
+            handles.enter_context(_change_during_acquisition(monkeypatch, latest.journal_path, change))
         patch.setattr(service.shutil, "copyfileobj", swap)
         assert _web_action(folder, "rebuild") == "failed"
-    assert copies and not copies[0].exists()
+    if change in {"listing", "last"}:
+        assert not copies
+    else:
+        assert copies and not copies[0].exists()
     assert not output.exists()
     assert _files(folder) == before
     assert _web_action(folder, "rebuild") == "completed"
@@ -424,3 +431,74 @@ def test_history_mapping_excluded_through_validation(
         pass
     if timing == "before":
         action(folder, plan)
+
+
+@contextmanager
+def _change_during_acquisition(monkeypatch, journal: Path, timing: str):
+    from frame_sorter import renamer
+
+    listing, lock = renamer.transaction_journals, renamer.read_lock
+    attempts = []
+    target = journal
+    if timing == "alias":
+        target = journal.parent.parent.parent / "journal-link.json"
+        target.hardlink_to(journal)
+
+    def touch():
+        attempts.append(target)
+        with ExitStack() as writer:
+            _mapped_write(target, writer)
+
+    def records(root):
+        if not attempts and timing == "listing":
+            touch()
+        return sorted(listing(root), key=lambda entry: entry == journal)
+
+    def acquire(path):
+        if not attempts and path == journal:
+            touch()
+        return lock(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "transaction_journals", records)
+        patch.setattr(renamer, "read_lock", acquire)
+        yield
+    assert attempts == [target]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Отображение журналов Windows")
+@pytest.mark.parametrize("timing", ["listing", "last", "alias"])
+@pytest.mark.parametrize("undo", [True, False])
+@pytest.mark.parametrize("action", [preview_rename, apply_rename])
+def test_history_protected_from_first_enumeration(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, timing: str, undo: bool, action,
+) -> None:
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    last = apply_rename(folder, analyze_folder(folder).csv_path)
+    plan = last.undo_csv_path if undo else analyze_folder(folder).csv_path
+    journal = (first if undo else last).journal_path
+    before = _files(folder)
+    with _change_during_acquisition(monkeypatch, journal, timing):
+        with pytest.raises(ValidationError, match="истори"):
+            action(folder, plan)
+    assert _files(folder) == before
+    with journal.open("r+b"):
+        pass
+    action(folder, plan)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Время доступа Windows")
+def test_history_access_signal_required(frame_directory: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from frame_sorter import renamer
+
+    folder = frame_directory
+    plan = apply_rename(folder, analyze_folder(folder).csv_path).undo_csv_path
+    before = _files(folder)
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "file_access_boundary_ns", lambda: 2**63 - 1)
+        for action in (preview_rename, apply_rename):
+            with pytest.raises(ValidationError, match="время доступа"):
+                action(folder, plan)
+    assert _files(folder) == before
+    preview_rename(folder, plan)

@@ -90,17 +90,23 @@ def _finish_transfer(path: Path, record: dict[str, Any]) -> bool:
     return True
 
 
+def registration_present(path: Path) -> bool:
+    """Учитывает и чужую запись, в том числе ссылку без цели."""
+    try:
+        _receipt(path).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def resume(path: Path) -> bool:
     """Завершает только зарегистрированный перенос под блокировкой каталога."""
     if os.name != "nt":
         return False
-    receipt = _receipt(path)
     try:
-        try:
-            receipt.lstat()
-        except FileNotFoundError:
+        if not registration_present(path):
             return False
-        with windows_file(receipt, delete=True) as descriptor:
+        with windows_file(_receipt(path), delete=True) as descriptor:
             changed = _finish_transfer(path, _read_receipt(descriptor, path))
             mark_for_deletion(descriptor)
             return changed
