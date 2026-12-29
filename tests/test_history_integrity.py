@@ -1,6 +1,7 @@
 """Проверка всей истории перед выбором, просмотром и исполнением операции."""
 
 import os
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -261,7 +262,10 @@ def test_history_directory_during_strict_check(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Наблюдение за каталогом в Windows")
-def test_history_directory_during_web_copy(frame_directory: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("change", ["directory", "earlier", "latest"])
+def test_history_directory_during_web_copy(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
     import shutil
     import subprocess
 
@@ -278,6 +282,7 @@ def test_history_directory_during_web_copy(frame_directory: Path, monkeypatch: p
         "testsrc2=size=96x64:rate=25:duration=0.48", "-an", "-c:v", "libx264", original,
     ], check=True, timeout=15)
     first = apply_rename(folder, analyze_folder(folder).csv_path)
+    latest = apply_rename(folder, analyze_folder(folder).csv_path)
     before = _files(folder)
     copies = []
     copy = service.shutil.copyfileobj
@@ -286,9 +291,12 @@ def test_history_directory_during_web_copy(frame_directory: Path, monkeypatch: p
         copy(source, target)
         if not copies:
             copies.append(Path(target.name).parent)
-            _swap_history(first.journal_path)
+            if change == "directory":
+                _swap_history(first.journal_path)
+            else:
+                _hold_reverted_write(handles, (first if change == "earlier" else latest).journal_path)
 
-    with monkeypatch.context() as patch:
+    with ExitStack() as handles, monkeypatch.context() as patch:
         patch.setattr(service.shutil, "copyfileobj", swap)
         assert _web_action(folder, "rebuild") == "failed"
     assert copies and not copies[0].exists()
@@ -296,3 +304,63 @@ def test_history_directory_during_web_copy(frame_directory: Path, monkeypatch: p
     assert _files(folder) == before
     assert _web_action(folder, "rebuild") == "completed"
     assert output.stat().st_size > 0
+
+
+def _hold_reverted_write(handles: ExitStack, journal: Path) -> None:
+    raw = journal.read_bytes()
+    offset = raw.index(b'csv_path": "') + len(b'csv_path": "')
+    writer = handles.enter_context(journal.open("r+b", buffering=0))
+    writer.seek(offset)
+    writer.write(b"z")
+    assert journal.read_bytes() != raw
+    writer.seek(offset)
+    writer.write(raw[offset:offset + 1])
+    assert journal.read_bytes() == raw
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Контроль открытой записи Windows")
+@pytest.mark.parametrize("earlier", [True, False])
+@pytest.mark.parametrize("undo", [True, False])
+@pytest.mark.parametrize("action", ["preview", "apply", "handoff", "alias"])
+def test_open_history_writer_during_check(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, earlier: bool, undo: bool, action: str,
+) -> None:
+    from frame_sorter import renamer
+
+    folder = frame_directory
+    first = apply_rename(folder, analyze_folder(folder).csv_path)
+    latest = apply_rename(folder, analyze_folder(folder).csv_path)
+    plan = latest.undo_csv_path if undo else analyze_folder(folder).csv_path
+    journal = (first if earlier else latest).journal_path
+    if action == "alias":
+        alias = folder.parent / "other-name.json"
+        alias.hardlink_to(journal)
+        journal = alias
+    before = _files(folder)
+    hashes, watch = renamer.protected_frame_hashes, renamer._watch_plan
+    attempts = []
+
+    def alter(*args, **kwargs):
+        result = hashes(*args, **kwargs)
+        _hold_reverted_write(handles, journal)
+        attempts.append(journal)
+        return result
+
+    @contextmanager
+    def release_before_preparation(*args, **kwargs):
+        with watch(*args, **kwargs):
+            yield
+        if action == "handoff":
+            handles.close()
+
+    operation = preview_rename if action == "preview" else apply_rename
+    with ExitStack() as handles, monkeypatch.context() as patch:
+        patch.setattr(renamer, "protected_frame_hashes", alter)
+        patch.setattr(renamer, "_watch_plan", release_before_preparation)
+        with pytest.raises(ValidationError, match="история"):
+            operation(folder, plan)
+    assert attempts == [journal]
+    preview_rename(folder, plan)
+    assert _files(folder) == before
+    with journal.open("rb"):
+        apply_rename(folder, plan)

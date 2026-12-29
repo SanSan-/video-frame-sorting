@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterator, NoReturn
 
 from filelock import FileLock, Timeout
 
+from frame_sorter import io_utils
 from frame_sorter.analysis import ALGORITHM_VERSION, sort_plan_id
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.io_utils import (
@@ -47,7 +48,6 @@ from frame_sorter.io_utils import (
 from frame_sorter.models import AnalysisSettings, FrameSequence, RenamePreview, RenameResult
 from frame_sorter.windows_files import (
     mark_for_deletion,
-    pending_journal,
     read_lock,
     publish_verified_journal,
     watch_directory,
@@ -77,18 +77,35 @@ CaptureFrames = Callable[[FrameSequence, dict[str, str]], None]
 
 
 @contextmanager
-def _watch_plan(folder: Path) -> Iterator[None]:
+def _watch_plan(folder: Path, hold: ExitStack | None = None) -> Iterator[None]:
     """Выявляет и замену с возвратом исходного содержимого до конца строгой проверки."""
     state = folder / STATE_DIRECTORY_NAME
     with ExitStack() as watches:
         try:
-            frames = watches.enter_context(watch_jpegs(folder, include_history=True))
-            history = watches.enter_context(watch_directory(state)) if state.is_dir() else None
+            # Открытие основного имени до подписки отделяет отложенное обновление
+            # атрибутов жёсткой ссылки от событий текущей операции.
+            with ExitStack() as initial:
+                _protect_history(folder, initial)
+                frames = watches.enter_context(watch_jpegs(folder, include_history=True))
+                history = watches.enter_context(watch_directory(state)) if state.is_dir() else None
         except OSError as exc:
             raise ValidationError(f"Не удалось установить наблюдение при проверке плана: {exc}") from exc
         yield
+        # Оповещение о записи может задержаться до закрытия последнего писателя.
+        # Сначала исключаем открытых писателей, затем проверяем накопленные события.
+        _protect_history(folder, hold if hold is not None else watches)
         if frames() or (history and history()):
             raise ValidationError("Во время проверки изменились JPEG или история переименований.")
+
+
+def _protect_history(folder: Path, locks: ExitStack) -> None:
+    if os.name != "nt":
+        return
+    try:
+        for journal in transaction_journals(folder):
+            locks.enter_context(read_lock(journal))
+    except OSError as exc:
+        raise ValidationError(f"Недоступна история переименований при проверке плана: {exc}") from exc
 
 
 def preview_rename(
@@ -158,40 +175,38 @@ def _apply_locked(
     emit_event: ProgressCallback | None,
     expected: PlanExpectation | None,
 ) -> RenameResult:
-    with _watch_plan(folder):
-        sequence, plan, metadata = _validated_plan(folder, csv_path, expected)
-        changes = [(source, target) for source, target in plan if source != target]
-        transaction_id = uuid.uuid4().hex
-        journal_path, journal, entries = _prepare_transaction(
-            folder,
-            sequence,
-            changes,
-            metadata,
-            csv_path,
-            transaction_id,
-        )
-    try:
-        with ExitStack() as history_locks:
-            if os.name == "nt":
-                for name, _, _ in sequence.history:
-                    history_locks.enter_context(read_lock(journal_path.parent / name))
+    with ExitStack() as history_locks:
+        with _watch_plan(folder, history_locks):
+            sequence, plan, metadata = _validated_plan(folder, csv_path, expected)
+            changes = [(source, target) for source, target in plan if source != target]
+            transaction_id = uuid.uuid4().hex
+            journal_path, journal, entries = _prepare_transaction(
+                folder,
+                sequence,
+                changes,
+                metadata,
+                csv_path,
+                transaction_id,
+            )
+        try:
             atomic_write_json(journal_path, journal, before_replace=partial(confirm_history, sequence))
-        undo_csv = _execute_transaction(
-            folder,
-            sequence,
-            plan,
-            metadata,
-            journal_path,
-            journal,
-            entries,
-            emit_event,
-        )
-    except KeyboardInterrupt as exc:
-        _rollback_after_failure(folder, journal_path, journal, exc)
-        raise
-    except Exception as exc:
-        rollback_error = _rollback_after_failure(folder, journal_path, journal, exc)
-        _raise_apply_failure(exc, rollback_error, journal_path)
+            history_locks.close()
+            undo_csv = _execute_transaction(
+                folder,
+                sequence,
+                plan,
+                metadata,
+                journal_path,
+                journal,
+                entries,
+                emit_event,
+            )
+        except KeyboardInterrupt as exc:
+            _rollback_after_failure(folder, journal_path, journal, exc)
+            raise
+        except Exception as exc:
+            rollback_error = _rollback_after_failure(folder, journal_path, journal, exc)
+            _raise_apply_failure(exc, rollback_error, journal_path)
     _emit(
         emit_event,
         phase="completed",
@@ -357,7 +372,7 @@ def _complete_verified(
     completed = {**journal, "status": "completed"}
     if os.name == "nt":
         with watch_jpegs(folder) as changed:
-            atomic_write_json(path, completed, publish_locked=commit)
+            atomic_write_json(path, {**completed, "confirmation_pending": 1}, publish_locked=commit)
     else:
         atomic_write_json(path, completed, before_replace=partial(_check_target_metadata, folder, snapshot))
     journal["status"] = "completed"
@@ -365,13 +380,11 @@ def _complete_verified(
 
 def _stage_completion(ready: int, temporary: Path, target: Path, journal: dict[str, Any]) -> int:
     """Сохраняет владельца до снятия признака удаления, обе записи остаются восстанавливаемыми."""
-    def checkpoint(pending: Path, destination: Path) -> None:
-        with pending_journal(pending):
-            os.replace(pending, destination)
 
     # Оба значения одинаковой длины. Меняем только поле верхнего уровня, сохраняя
     # остальной JSON и возможность прочитать verifying при остановке после переноса.
-    expected = (json.dumps(journal, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    pending = {**journal, "confirmation_pending": 1}
+    expected = (json.dumps(pending, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     prefix = b'\n  "status": "'
     offset = expected.index(prefix) + len(prefix)
     with mmap.mmap(ready, 0) as data:
@@ -386,7 +399,7 @@ def _stage_completion(ready: int, temporary: Path, target: Path, journal: dict[s
         "name": temporary.name, "identity": _file_identity(ready),
         "sha256": hashlib.sha256(expected).hexdigest(),
     }
-    atomic_write_json(target, journal, publish=checkpoint)
+    atomic_write_json(target, journal)
     return offset
 
 
@@ -405,14 +418,7 @@ def _confirm_installed_journal(
         # До последней сверки на диске и в отображении остаётся verifying.
         os.fsync(ready)
         confirm_snapshot()
-        try:
-            data[offset:offset + 9] = b"completed"
-            data.flush()
-            os.fsync(ready)
-        except (Exception, KeyboardInterrupt):
-            data[offset:offset + 9] = b"verifying"
-            data.flush()
-            raise
+        _confirm_status(ready, data, offset, b"completed", confirm_snapshot)
 
 
 def _run_rename_phase(
@@ -985,19 +991,41 @@ def _rollback_transaction(
         _restore_targets_to_temporary(entries)
     _set_status(journal_path, journal, "rollback_sources")
     _restore_sources(entries)
-    _verify_restored_sources(entries)
-    _remove_completion_stage(journal_path, journal)
-    _remove_unfinished_undo(folder, journal_path, journal)
-    _check_temporary_files(folder, journal["transaction_id"], set())
-    result = dict(journal)
-    if recovered:
-        result["recovered"] = True
-    if os.name == "nt":
-        atomic_write_json(journal_path, result, publish=_publish_rollback)
-        result["status"] = "rolled_back"
-    else:
-        _set_status(journal_path, result, "rolled_back")
-    journal.update(result)
+    with ExitStack() as restored:
+        if os.name == "nt":
+            for entry in entries:
+                restored.enter_context(read_lock(Path(entry["source_path"])))
+        _verify_restored_sources(entries)
+        _remove_completion_stage(journal_path, journal)
+        _remove_unfinished_undo(folder, journal_path, journal)
+        _check_temporary_files(folder, journal["transaction_id"], set())
+        result = dict(journal)
+        if recovered:
+            result["recovered"] = True
+        if os.name == "nt":
+            publish = partial(_publish_rollback, verify=partial(_check_restored, folder, journal_path, result))
+            atomic_write_json(journal_path, {**result, "confirmation_pending": 1}, publish=publish)
+            result["status"] = "rolled_back"
+        else:
+            _set_status(journal_path, result, "rolled_back")
+        journal.update(result)
+
+
+def _check_restored(folder: Path, path: Path, journal: dict[str, Any]) -> None:
+    """Повторная проверка не удаляет файлы, появившиеся после очистки."""
+    if _journal_stages(path):
+        raise TransactionError("Повторно занято имя временного журнала.")
+    transaction = journal["transaction_id"]
+    _check_temporary_files(folder, transaction, set())
+    for suffix in (".csv", ".meta.json"):
+        name = f"frame-sort-undo-{transaction}{suffix}"
+        if _undo_stage_names(folder, name, journal.get("undo_stages", {}), journal.get("undo_files", {})):
+            raise TransactionError(f"Повторно занято временное имя обратного плана: {name}")
+        final = folder / name
+        if _part_present(final):
+            if name not in journal.get("undo_conflicts", {}):
+                raise TransactionError(f"Повторно занято имя обратного плана: {name}")
+            _clean_final_part(final, journal)
 
 
 def _journal_stages(path: Path) -> list[Path]:
@@ -1005,22 +1033,57 @@ def _journal_stages(path: Path) -> list[Path]:
     return [p for p in path.parent.iterdir() if pattern.fullmatch(p.name)]
 
 
-def _publish_rollback(temporary: Path, path: Path) -> None:
+def _publish_rollback(
+    descriptor: int | None, temporary: Path, path: Path, *, verify: Callable[[], None],
+) -> None:
     """Остановка до проверки остатков оставляет читаемую фазу восстановления."""
-    with pending_journal(temporary) as descriptor:
-        os.replace(temporary, path)
-        with mmap.mmap(descriptor, 0) as data:
-            pending = b'"rollback_sources"'
-            prefix = b'\n  "status": '
-            offset = data.find(prefix) + len(prefix)
-            if data[offset:offset + len(pending)] != pending:
-                raise TransactionError("Неверная фаза подтверждения отката.")
-            if _journal_stages(path):
-                raise TransactionError("Повторно занято имя временного журнала.")
-            # Пробелы после значения допустимы в JSON и сохраняют смещения остальных полей.
-            data[offset:offset + len(pending)] = b'"rolled_back"'.ljust(len(pending))
-            data.flush()
-            os.fsync(descriptor)
+    if descriptor is None:
+        raise TransactionError("Для подтверждения отката нужен защищённый журнал.")
+    io_utils.install_prepared(descriptor, temporary, path)
+    with mmap.mmap(descriptor, 0) as data:
+        pending = b'"rollback_sources"'
+        prefix = b'\n  "status": '
+        offset = data.find(prefix) + len(prefix)
+        if data[offset:offset + len(pending)] != pending:
+            raise TransactionError("Неверная фаза подтверждения отката.")
+        verify()
+        _confirm_status(descriptor, data, offset, b'"rolled_back"'.ljust(len(pending)), verify)
+
+
+def _confirm_status(
+    descriptor: int, data: mmap.mmap, offset: int, status: bytes, verify: Callable[[], None],
+) -> None:
+    """До завершения обеих проверок прерывание оставляет фазу восстановления."""
+    key = b'\n  "confirmation_pending": '
+    marker = data.rfind(key)
+    if marker < 0 or data[marker + len(key)] != ord("1"):
+        raise TransactionError("В журнале нет признака незавершённой записи.")
+    target = slice(offset, offset + len(status))
+    previous = data[target]
+    # Предварительное решение не меняет ни одного байта общего отображения.
+    with mmap.mmap(descriptor, 0, access=mmap.ACCESS_COPY) as candidate:
+        candidate[target] = status
+        verify()
+        data[target] = candidate[target]
+    try:
+        verify()
+        data.flush()
+        os.fsync(descriptor)
+        verify()
+        # Один байт фиксирует решение. До этой точки даже после аварийного закрытия
+        # дескриптора читатель продолжает восстановление по прежней фазе.
+        data[marker + len(key)] = ord("0")
+        # До открытия журнала читателям проверяем и сам переход, и сброс записи.
+        verify()
+        data.flush()
+        os.fsync(descriptor)
+        verify()
+    except (Exception, KeyboardInterrupt):
+        data[marker + len(key)] = ord("1")
+        data[target] = previous
+        data.flush()
+        os.fsync(descriptor)
+        raise
 
 
 def _remove_completion_stage(path: Path, journal: dict[str, Any]) -> None:

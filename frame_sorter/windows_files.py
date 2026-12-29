@@ -111,25 +111,21 @@ def watch_files(
         _winapi.CloseHandle(handle)
 
 
-@contextmanager
-def pending_journal(path: Path) -> Iterator[int]:
-    """При переносе журнала разрешает смену имени, удерживая запрет чтения до проверки."""
-    import _winapi
-
-    share_delete = 4
-    handle = _winapi.CreateFile(
-        str(path), _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, share_delete, 0, _winapi.OPEN_EXISTING, 0, 0,
-    )
-    with _descriptor(handle, os.O_RDWR) as descriptor:
-        yield descriptor
-
-
 def publish_verified_journal(descriptor: int, target: Path) -> None:
     """Устанавливает журнал под исключительным доступом до подтверждения статуса."""
+    _rename_file(descriptor, target, replace=True, posix=True)
+
+
+def rename_prepared(descriptor: int, target: Path, *, replace: bool) -> None:
+    """Обычный перенос соблюдает ограничения открытых дескрипторов назначения."""
+    _rename_file(descriptor, target, replace=replace, posix=False)
+
+
+def _rename_file(descriptor: int, target: Path, *, replace: bool, posix: bool) -> None:
     import ctypes
     from ctypes import wintypes
 
-    name = str(target)
+    name = str(target.absolute())
     length = len(name.encode("utf-16-le"))
 
     class RenameInfo(ctypes.Structure):
@@ -139,11 +135,11 @@ def publish_verified_journal(descriptor: int, target: Path) -> None:
         ]
 
     # FileRenameInfoEx допускает замену записи с открытым дескриптором FILE_SHARE_DELETE.
-    replace_existing = 1
-    posix_semantics = 2
-    info = RenameInfo(replace_existing | posix_semantics, None, length, name)
+    # FileRenameInfo принимает BOOLEAN, FileRenameInfoEx — маску флагов.
+    flags = int(replace) | (2 if posix else 0)
+    info = RenameInfo(flags, None, length, name)
     mark_for_deletion(descriptor, delete=False)
-    _set_file_info(descriptor, 22, info)
+    _set_file_info(descriptor, 22 if posix else 3, info)
 
 
 def _open_handle(

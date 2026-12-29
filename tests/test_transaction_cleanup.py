@@ -6,7 +6,6 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -570,7 +569,9 @@ def test_conflict_journal_failure_keeps_stage(
 
 
 @pytest.mark.parametrize("operation", ["sort", "undo", "no_moves"])
-@pytest.mark.parametrize("failure", ["crash", "disk", "flush", "flush_explicit", "confirmed"])
+@pytest.mark.parametrize("failure", [
+    "crash", "disk", "flush", "flush_explicit", "candidate", "pending", "confirmed",
+])
 def test_recover_unconfirmed_commit_after_restart(
     frame_directory: Path, operation: str, failure: str,
 ) -> None:
@@ -596,7 +597,7 @@ from frame_sorter.exceptions import TransactionError
 
 folder, plan, frame = map(Path, sys.argv[1:4])
 failure = sys.argv[4]
-replace, write = os.replace, io_utils._write_text
+replace, write = io_utils.install_prepared, io_utils._write_text
 phase = "initial"
 
 def flush(fd, text):
@@ -607,12 +608,12 @@ def flush(fd, text):
     if '"status": "completed"' in text:
         phase = "prepared"
 
-def interrupt(source, target):
+def interrupt(fd, source, target):
     global phase
     if phase != "prepared" or not target.name.startswith("transaction-"):
-        return replace(source, target)
+        return replace(fd, source, target)
     change_time()
-    replace(source, target)
+    replace(fd, source, target)
     if failure == "crash":
         os._exit(71)
     phase = "replaced"
@@ -631,7 +632,18 @@ def at_commit(ready, offset, root, snapshot, changed):
         if fd == ready and failure.startswith("flush"):
             os._exit(73)
 
+    polls = 0
+
     def observe():
+        nonlocal polls
+        polls += 1
+        if failure in ("candidate", "pending"):
+            if polls == 2 and failure == "candidate":
+                change_time()
+                return False
+            if polls == (3 if failure == "candidate" else 4):
+                change_time()
+                os._exit(73)
         result = changed()
         if failure.startswith("flush"):
             change_time()
@@ -643,7 +655,7 @@ def at_commit(ready, offset, root, snapshot, changed):
 
 if failure in ("crash", "disk"):
     io_utils._write_text = flush
-    os.replace = interrupt
+    io_utils.install_prepared = interrupt
 else:
     renamer._confirm_installed_journal = at_commit
 try:
@@ -672,7 +684,11 @@ except TransactionError:
             apply_rename(folder, record["undo_csv_path"])
             assert content_hashes(folder) == before
         return
-    assert _read(journal)["status"] == "verifying"
+    if failure == "pending":
+        assert _read(journal)["confirmation_pending"] == 1
+    else:
+        assert _read(journal)["status"] == "verifying"
+    assert io_utils.read_artifact_json(journal)["status"] == "verifying"
     assert not any(inspect_folder_artifacts(folder)["actions"].values())
     with pytest.raises(TransactionError, match="незавершённая"):
         analyze_folder(folder)
@@ -858,18 +874,26 @@ def test_reused_checkpoint_name(
     before = content_hashes(folder)
     foreign = []
 
-    @contextmanager
-    def interrupt(temporary):
-        with windows_files.pending_journal(temporary):
-            yield
-        if not foreign:
+    install = io_utils.install_prepared
+    write = io_utils._write_text
+    checkpoint = False
+
+    def remember(fd, text):
+        nonlocal checkpoint
+        write(fd, text)
+        checkpoint = '"completion_stage":' in text
+
+    def interrupt(fd, temporary, target):
+        install(fd, temporary, target)
+        if checkpoint and not foreign:
             assert not temporary.exists()
             temporary.write_bytes(b"other")
             foreign.append(temporary)
             raise failure()
 
     with monkeypatch.context() as patch:
-        patch.setattr(renamer, "pending_journal", interrupt)
+        patch.setattr(io_utils, "_write_text", remember)
+        patch.setattr(io_utils, "install_prepared", interrupt)
         with pytest.raises(KeyboardInterrupt if failure is KeyboardInterrupt else TransactionError):
             apply_rename(folder, plan)
     reused, = foreign
@@ -894,9 +918,42 @@ def _check_reused_journal(folder: Path, reused: Path, plan: Path, before: dict) 
     preview_rename(folder, plan)
 
 
+def _interrupt_confirmation(patch, when, change):
+    """Вмешательство при записи самого признака и его сбросе, независимо от числа опросов."""
+    confirm = renamer._confirm_status
+    triggered = []
+
+    class Mapping:
+        def __init__(self, data):
+            self.data = data
+
+        def __getattr__(self, name):
+            return getattr(self.data, name)
+
+        def __getitem__(self, key):
+            return self.data[key]
+
+        def __setitem__(self, key, value):
+            if value == ord("0") and not triggered:
+                triggered.append(key)
+                if when == "marker":
+                    change()
+            self.data[key] = value
+
+        def flush(self):
+            self.data.flush()
+            if when == "flush" and triggered and self.data[triggered[0]] == ord("0"):
+                change()
+
+    def intercept(fd, data, offset, status, verify):
+        confirm(fd, Mapping(data), offset, status, verify)
+
+    patch.setattr(renamer, "_confirm_status", intercept)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Завершение отката в Windows")
 @pytest.mark.parametrize("entry", ["rollback", "auto", "explicit"])
-@pytest.mark.parametrize("when", ["cleanup", "writing", "install"])
+@pytest.mark.parametrize("when", ["cleanup", "writing", "install", "marker", "flush"])
 def test_late_reuse_before_rollback_confirmation(
     frame_directory: Path, monkeypatch: pytest.MonkeyPatch, entry: str, when: str,
 ) -> None:
@@ -907,11 +964,11 @@ def test_late_reuse_before_rollback_confirmation(
     cleanup = renamer._remove_unfinished_undo
     write = io_utils._write_text
     names = []
-    replace = os.replace
+    replace = io_utils.install_prepared
     confirming = False
 
-    def install(source, target):
-        replace(source, target)
+    def install(fd, source, target):
+        replace(fd, source, target)
         if confirming and when == "install":
             names[0].write_bytes(b"other")
 
@@ -936,10 +993,12 @@ def test_late_reuse_before_rollback_confirmation(
             names[0].write_bytes(b"other")
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "replace", install)
+        patch.setattr(io_utils, "install_prepared", install)
         patch.setattr(renamer, "publish_verified_journal", stop)
         patch.setattr(renamer, "_remove_unfinished_undo", occupy)
         patch.setattr(io_utils, "_write_text", interrupt)
+        if when in ("marker", "flush"):
+            _interrupt_confirmation(patch, when, lambda: names[0].write_bytes(b"other"))
         with pytest.raises(TransactionError):
             apply_rename(folder, plan)
         if entry != "rollback":
@@ -958,18 +1017,18 @@ def test_stop_after_installing_rollback_record(frame_directory: Path) -> None:
     before = content_hashes(folder)
     child = """
 import os, sys
-from frame_sorter import renamer, service
-cleanup, replace = renamer._remove_unfinished_undo, os.replace
+from frame_sorter import io_utils, renamer, service
+cleanup, replace = renamer._remove_unfinished_undo, io_utils.install_prepared
 
 def fail(*args):
     raise OSError("Прервано до фиксации")
 
 def on_cleanup(*args):
     cleanup(*args)
-    os.replace = stop
+    io_utils.install_prepared = stop
 
-def stop(source, target):
-    replace(source, target)
+def stop(fd, source, target):
+    replace(fd, source, target)
     source.write_bytes(b"other")
     os._exit(75)
 
@@ -984,3 +1043,252 @@ service.apply_rename(*sys.argv[1:])
     assert result.returncode == 75, result.stderr
     reused, = _journal(folder).parent.glob("*.tmp")
     _check_reused_journal(folder, reused, plan, before)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Защита имён при подтверждении отката в Windows")
+@pytest.mark.parametrize("route", ["automatic", "folder", "journal"])
+@pytest.mark.parametrize("part", ["source", "frame", "csv", "json"])
+def test_rollback_confirmation_protects_restored_set(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, route: str, part: str,
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    publish = renamer._publish_rollback
+    attempts = []
+
+    def fail(*args, **kwargs):
+        raise OSError("Отказ до подтверждения")
+
+    def occupy(*args, **kwargs):
+        data = _read(_journal(folder))
+        entry = data["entries"][0]
+        other = folder / entry["temporary"]
+        if part == "source":
+            try:
+                (folder / entry["source"]).rename(other)
+            except PermissionError:
+                pass
+        else:
+            if part != "frame":
+                other = folder / next(v for k, v in data["undo_stages"].items() if k.endswith(part))
+            other.write_bytes(b"foreign")
+        attempts.append(other)
+        publish(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "_complete_verified", fail)
+        patch.setattr(renamer, "_publish_rollback", occupy if route == "automatic" else fail)
+        with pytest.raises(TransactionError):
+            apply_rename(folder, plan)
+        journal = _journal(folder)
+        if route != "automatic":
+            patch.setattr(renamer, "_publish_rollback", occupy)
+            selected = journal if route == "journal" else None
+            if part == "source":
+                recover_transaction(folder, selected)
+            else:
+                with pytest.raises(TransactionError):
+                    recover_transaction(folder, selected)
+    foreign, = attempts
+    assert content_hashes(folder) == before
+    if part != "source":
+        assert _read(journal)["status"] == "rollback_sources"
+        with pytest.raises((TransactionError, ValidationError)):
+            analyze_folder(folder)
+        assert foreign.read_bytes() == b"foreign"
+        foreign.unlink()
+        recover_transaction(folder)
+    assert _read(journal)["status"] == "rolled_back"
+    assert not foreign.exists()
+    assert content_hashes(folder) == before
+    preview_rename(folder, plan)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Перенос открытого файла в Windows")
+@pytest.mark.parametrize("phase", [
+    "prepared", "phase1", "phase2", "verifying", "checkpoint",
+    "rollback_targets", "rollback_sources", "confirmation",
+])
+def test_journal_object_survives_interrupted_transfer(frame_directory: Path, phase: str) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    child = """
+import os, sys, json
+from frame_sorter import io_utils, renamer, service
+folder, plan, phase = sys.argv[1:]
+write, install = io_utils._write_text, io_utils.install_prepared
+state = None
+
+def remember(fd, text):
+    global state
+    write(fd, text)
+    if '"status":' in text:
+        data = json.loads(text)
+        state = "checkpoint" if "completion_stage" in data else data["status"]
+
+def interrupt(fd, source, target):
+    if state != phase:
+        return install(fd, source, target)
+    foreign = source.with_suffix(".foreign")
+    foreign.write_bytes(b"foreign")
+    try:
+        source.rename(source.with_suffix(".aside"))
+        foreign.rename(source)
+    except PermissionError:
+        pass
+    install(fd, source, target)
+    os._exit(76)
+
+def fail(*args):
+    raise OSError("Прервано до фиксации")
+
+confirm = renamer._publish_rollback
+def on_confirmation(*args, **kwargs):
+    global phase
+    phase = "rollback_sources"
+    return confirm(*args, **kwargs)
+
+if phase.startswith("rollback") or phase == "confirmation":
+    renamer._complete_verified = fail
+    renamer._publish_rollback = on_confirmation
+io_utils._write_text = remember
+io_utils.install_prepared = interrupt
+service.apply_rename(folder, plan)
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", child, folder, plan, phase],
+        capture_output=True, timeout=30,
+    )
+    assert result.returncode == 76, result.stderr
+    journal = _journal(folder)
+    expected = {"checkpoint": "verifying", "confirmation": "rollback_sources"}.get(phase, phase)
+    assert _read(journal)["status"] == expected
+    other, = journal.parent.glob("*.foreign")
+    with pytest.raises((TransactionError, ValidationError)):
+        preview_rename(folder, plan)
+    recover_transaction(folder)
+    assert other.read_bytes() == b"foreign"
+    assert _read(journal)["status"] == "rolled_back"
+    assert content_hashes(folder) == before
+    preview_rename(folder, plan)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Момент подтверждения журнала Windows")
+@pytest.mark.parametrize("operation", ["sort", "undo", "no_moves"])
+@pytest.mark.parametrize("restore", [True, False])
+@pytest.mark.parametrize("poll", [1, 2, "marker", "flush"])
+def test_timestamp_after_status_poll(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, operation: str, restore: bool, poll: int | str,
+) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    if operation != "sort":
+        first = apply_rename(folder, plan)
+        plan = first.undo_csv_path if operation == "undo" else analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    stamps = {name: (folder / name).stat().st_mtime_ns for name in before}
+    previous = set(io_utils.transaction_journals(folder))
+    pairs = set(folder.glob("frame-sort-undo-*"))
+    confirm = renamer._confirm_installed_journal
+    observed = []
+
+    def change_time():
+        path = min(folder.glob("*.jpg"))
+        stamp = path.stat().st_mtime_ns
+        os.utime(path, ns=(stamp, stamp + 100_000_000))
+        assert path.stat().st_mtime_ns != stamp
+        if restore:
+            os.utime(path, ns=(stamp, stamp))
+
+    def intercept(fd, offset, root, snapshot, changed):
+        def after_poll():
+            result = changed()
+            observed.append(result)
+            if len(observed) == poll:
+                change_time()
+            return result
+
+        confirm(fd, offset, root, snapshot, after_poll)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renamer, "_confirm_installed_journal", intercept)
+        if isinstance(poll, str):
+            _interrupt_confirmation(patch, poll, change_time)
+        with pytest.raises(TransactionError, match="метаданные JPEG"):
+            apply_rename(folder, plan)
+    assert observed[-1]
+    if isinstance(poll, int):
+        assert len(observed) > poll
+    journal, = set(io_utils.transaction_journals(folder)) - previous
+    assert _read(journal)["status"] == "rolled_back"
+    assert content_hashes(folder) == before
+    assert set(folder.glob("frame-sort-undo-*")) == pairs
+    assert not list(folder.rglob("*.tmp"))
+    if not restore:
+        with pytest.raises(ValidationError):
+            preview_rename(folder, plan)
+        for name, stamp in stamps.items():
+            os.utime(folder / name, ns=(stamp, stamp))
+    preview_rename(folder, apply_rename(folder, plan).undo_csv_path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Прерывание между записью и подтверждением в Windows")
+@pytest.mark.parametrize("explicit", [False, True])
+def test_stop_before_rollback_acknowledgement(frame_directory: Path, explicit: bool) -> None:
+    folder = frame_directory
+    plan = analyze_folder(folder).csv_path
+    before = content_hashes(folder)
+    child = """
+import os, sys
+from frame_sorter import renamer, service
+check = renamer._check_restored
+calls = 0
+
+def fail(*args):
+    raise OSError("Ошибка при фиксации")
+
+def interrupt(root, path, journal):
+    global calls
+    calls += 1
+    if calls == 3:
+        (root / journal["entries"][0]["temporary"]).write_bytes(b"foreign")
+        os._exit(79)
+    check(root, path, journal)
+
+renamer._complete_verified = fail
+renamer._check_restored = interrupt
+service.apply_rename(*sys.argv[1:])
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", child, folder, plan],
+        timeout=30, capture_output=True,
+    )
+    assert result.returncode == 79, result.stderr
+    journal = _journal(folder)
+    raw = _read(journal)
+    assert raw["confirmation_pending"] == 1
+    assert io_utils.read_artifact_json(journal)["status"] == "rollback_sources"
+    with pytest.raises(TransactionError):
+        preview_rename(folder, plan)
+    selected = journal if explicit else None
+    with pytest.raises(TransactionError):
+        recover_transaction(folder, selected)
+    foreign = folder / raw["entries"][0]["temporary"]
+    assert foreign.read_bytes() == b"foreign"
+    foreign.unlink()
+    assert recover_transaction(folder, selected) == journal
+    assert _read(journal)["confirmation_pending"] == 0
+    assert io_utils.read_artifact_json(journal)["status"] == "rolled_back"
+    assert content_hashes(folder) == before
+    preview_rename(folder, plan)
+
+
+@pytest.mark.parametrize("flag", [True, None, 0.0, 2, "0"])
+def test_invalid_journal_confirmation_blocks_operations(tmp_path: Path, flag) -> None:
+    path = tmp_path / io_utils.STATE_DIRECTORY_NAME / "transaction-test.json"
+    io_utils.atomic_write_json(path, {"status": "rolled_back", "confirmation_pending": flag})
+    entries = io_utils.completed_transactions(tmp_path)
+    with pytest.raises(TransactionError, match="признак"):
+        next(entries)

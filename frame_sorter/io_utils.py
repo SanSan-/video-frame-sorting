@@ -20,7 +20,9 @@ from PIL import Image
 
 from frame_sorter.exceptions import TransactionError, ValidationError
 from frame_sorter.models import FrameEntry, FrameSequence
-from frame_sorter.windows_files import mark_for_deletion, read_lock, watch_directory, watch_files, windows_file
+from frame_sorter.windows_files import (
+    mark_for_deletion, read_lock, rename_prepared, watch_directory, watch_files, windows_file,
+)
 
 FRAME_NAME_RE = re.compile(
     r"^(?P<prefix>.+_)(?P<index>\d+)(?P<extension>\.jpe?g)$",
@@ -357,17 +359,54 @@ def _write_text(descriptor: int, text: str) -> None:
         os.fsync(descriptor)
 
 
-def _remove_owned_temporary(path: Path, owner: os.stat_result | None) -> None:
-    """Имя после замены мог занять другой файл. Проверяем открытый объект."""
-    if owner is None:
+PublishFile = Callable[[int | None, Path, Path], None]
+
+
+def install_prepared(
+    descriptor: int | None, temporary: Path, target: Path, *, replace: bool = True,
+) -> None:
+    """Переносит сам открытый объект. При отказе чужое имя не очищается."""
+    if descriptor is None:
+        os.replace(temporary, target)
         return
-    with suppress(OSError):
-        if os.name == "nt":
-            with windows_file(path, delete=True) as descriptor:
-                if os.path.samestat(os.fstat(descriptor), owner):
-                    mark_for_deletion(descriptor)
-        elif os.path.samestat(path.lstat(), owner):
-            path.unlink()
+    try:
+        rename_prepared(descriptor, target, replace=replace)
+    except (Exception, KeyboardInterrupt):
+        # При исключении после успешного переноса нельзя удалить установленный журнал.
+        with suppress(OSError):
+            if os.path.samestat(temporary.lstat(), os.fstat(descriptor)):
+                mark_for_deletion(descriptor)
+        raise
+
+
+@contextmanager
+def _prepared_text(path: Path, text: str) -> Iterator[tuple[int | None, Path]]:
+    """В Windows исключает повторное открытие временного имени между записью и переносом."""
+    if os.name == "nt":
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        with windows_file(temporary, exclusive_create=True, delete=True) as descriptor:
+            mark_for_deletion(descriptor)
+            _write_text(descriptor, text)
+            yield descriptor, temporary
+        return
+
+    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
+    owner = None
+    try:
+        try:
+            owner = os.fstat(descriptor)
+            _write_text(descriptor, text)
+        finally:
+            os.close(descriptor)
+        if not os.path.samestat(temporary.lstat(), owner):
+            raise ValidationError("После записи изменился временный файл.")
+        yield None, temporary
+    except (Exception, KeyboardInterrupt):
+        with suppress(OSError):
+            if owner is not None and os.path.samestat(temporary.lstat(), owner):
+                temporary.unlink()
+        raise
 
 
 def atomic_write_text(
@@ -376,7 +415,7 @@ def atomic_write_text(
     on_prepare: Callable[[Path, Path], None] | None = None,
     on_publish: Callable[[Path, str], None] | None = None,
     before_replace: Callable[[], None] | None = None,
-    publish: Callable[[Path, Path], None] | None = None,
+    publish: PublishFile | None = None,
 ) -> None:
     """Атомарно записывает UTF-8 без BOM в каталог назначения."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -396,21 +435,10 @@ def atomic_write_text(
             on_publish(path, text)
         return
 
-    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    temporary = Path(name)
-    owner = None
-    try:
-        try:
-            owner = os.fstat(descriptor)
-            _write_text(descriptor, text)
-        finally:
-            os.close(descriptor)
+    with _prepared_text(path, text) as (descriptor, temporary):
         if before_replace is not None:
             before_replace()
-        (publish or os.replace)(temporary, path)
-    except (Exception, KeyboardInterrupt):
-        _remove_owned_temporary(temporary, owner)
-        raise
+        (publish or install_prepared)(descriptor, temporary, path)
 
 
 def atomic_write_json(
@@ -419,7 +447,7 @@ def atomic_write_json(
     on_prepare: Callable[[Path, Path], None] | None = None,
     on_publish: Callable[[Path, str], None] | None = None,
     before_replace: Callable[[], None] | None = None,
-    publish: Callable[[Path, Path], None] | None = None,
+    publish: PublishFile | None = None,
     publish_locked: Callable[[int, Path, Path], None] | None = None,
 ) -> None:
     """Атомарно записывает читаемый JSON как UTF-8 без BOM."""
@@ -448,10 +476,25 @@ def read_artifact_json(path: Path) -> Any:
     """Читает JSON и отклоняет непарные суррогаты, которые декодер допускает в строках."""
     text = path.read_text(encoding="utf-8")
     data = json.loads(text)
+    if isinstance(data, dict) and "confirmation_pending" in data and path.match("transaction-*.json"):
+        _read_confirmation(data)
     if re.search(r"\\u[dD][89a-fA-F]", text):
         # Экранированные пары разрешены. Проверяем уже декодированное значение.
         json.dumps(data, ensure_ascii=False).encode("utf-8")
     return data
+
+
+def _read_confirmation(data: dict[str, Any]) -> None:
+    """Прерванный перенос статуса не открывает новую работу с каталогом."""
+    pending = data["confirmation_pending"]
+    if not isinstance(pending, int) or isinstance(pending, bool) or pending not in (0, 1):
+        raise ValueError("Неверный признак завершения записи журнала.")
+    if pending:
+        status = data.get("status")
+        if status == "completed":
+            data["status"] = "verifying"
+        elif status == "rolled_back":
+            data["status"] = "rollback_sources"
 
 
 def transaction_journals(folder: Path) -> list[Path]:

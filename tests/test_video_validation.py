@@ -637,6 +637,11 @@ def test_secondary_error_on_header_line_is_not_a_mux_diagnostic(
         ("Stream stopped early", "ошибка чтения"),
         ("Stream ended too early", "ошибка чтения"),
         ("Stream ended 120 ms early", "ошибка чтения"),
+        ("Stream ended 120 ms before its declared duration", "ошибка чтения"),
+        ("Stream terminated 0.3 s before the advertised end", "ошибка чтения"),
+        ("End of stream reached unexpectedly", "ошибка чтения"),
+        ("End of stream was reached abruptly", "ошибка чтения"),
+        ("End of stream reached normally", None),
         ("File ended 1 second early", "ошибка чтения"),
         ("Stream ended 512 bytes short", "ошибка чтения"),
         ("Track #1 stopped 1.25s EARLY", "ошибка чтения"),
@@ -684,6 +689,14 @@ def test_secondary_error_on_header_line_is_not_a_mux_diagnostic(
         ("Input stream #0:1 (audio): 3 packets read (600 bytes); Error reading", "ошибка чтения"),
         ("3 packets read (3072 bytes), 0 errors", None),
         ("Read 3 packets successfully, 0 read errors", None),
+        ("Read 3 packets successfully (0 read errors)", None),
+        ("Read 3 packets successfully with 0 read errors", None),
+        ("Read 3 packets successfully (1 read error)", "ошибка чтения"),
+        ("Read 3 packets successfully with 02 read errors", "ошибка чтения"),
+        ("Read 3 packets successfully (0 read errors); error reading input", "ошибка чтения"),
+        ("Read 3 packets with 0 read errors\nEnd of stream reached unexpectedly", "ошибка чтения"),
+        ("3 packets successfully read (3072 bytes) with 0 read errors and 0 decoding errors", None),
+        ("3 packets read (0 read errors) and 1 decoding error", "ошибка чтения"),
         ("Read 3 packets successfully (3072 bytes in total)", None),
         ("[in#0] 3 packets read (3 KiB total); 00 reading errors", None),
         ("Statistics: 3072 bytes read, 0 seeks, 0 read errors", None),
@@ -775,6 +788,9 @@ def test_mixed_audio_diagnostics_control_attempts_and_publication(
     else:
         _assert_rejected(single_frame, rejection)
         assert attempts == ["0:1"]
+        stderr = _MUX_ERROR
+        assert video.rebuild_video(single_frame).output_video.is_file()
+        assert attempts == ["0:1", "0:1", "0:2"]
 
 
 @pytest.mark.parametrize(

@@ -653,6 +653,7 @@ _READ_ERROR = re.compile(
     rf"\b{_STREAM_END}\s+(?:prematurely|unexpectedly|abruptly|early|too (?:early|soon))\b|"
     rf"\b{_STREAM_END}\s+(?:well\s+)?(?:before|(?:earlier|sooner)\s+than)\b|"
     rf"\b(?:premature|unexpected|abrupt)(?:ly)?\s+(?:(?:stream|file)\s+)?{_STREAM_END}\b|"
+    r"\bend of (?:the )?(?:stream|track) (?:was )?(?:reached|detected) (?:unexpectedly|abruptly)\b|"
     r"\bcut short\b|"
     r"end of file|short read|"
     r"\bEOF\b|read timeout|read timed out|incomplete input",
@@ -662,7 +663,8 @@ _STREAM_SUBJECT = re.compile(r"\b(?:file|track|stream)\b", re.IGNORECASE | re.AS
 _SHORT_INPUT = re.compile(
     r"\b(?:premature(?:ly)?|truncated|interrupted|too (?:early|soon|short)|"
     r"\d+(?:\s*[a-zµμ]+)?\s+(?:early|short)|"
-    r"(?:earlier|sooner|shorter) than|short of|before(?: reaching)?(?: the| its)? (?:expected|end))\b",
+    r"(?:earlier|sooner|shorter) than|short of|"
+    r"before(?: reaching)?(?: the| its)? (?:expected|declared|advertised|end))\b",
     re.IGNORECASE | re.ASCII,
 )
 _INPUT_OPERATION = re.compile(
@@ -696,6 +698,8 @@ _NO_ERRORS = re.compile(
     r"0+ (?:(?:decoding|read|reading) )?errors?",
     re.IGNORECASE | re.ASCII,
 )
+_PARENTHESIZED_ZERO = re.compile(rf"\(({_NO_ERRORS.pattern})\)", _NO_ERRORS.flags)
+_REPORT_SEPARATOR = re.compile(r"[,;]| (?:with|and) ", re.IGNORECASE | re.ASCII)
 _INPUT_FILE_LABEL = re.compile(r"input file #\d+ \(<path>\):", re.IGNORECASE | re.ASCII)
 _FAILURE_WORD = re.compile(
     r"\b(?:error|errors|fail|failed|failure|cannot|can't|could not|unable|invalid|corrupt|corrupted|"
@@ -738,7 +742,8 @@ def _is_read_report(line: str) -> bool:
     # Любые другие слова, включая отрицание и ошибки, остаются для полной проверки.
     report = " ".join(_REPORT_MODIFIER.sub(" ", report).split())
     report = report.replace(" )", ")").replace("( ", "(")
-    fields = [field.strip() for field in re.split(r"[,;]", report.rstrip(".;"))]
+    report = _PARENTHESIZED_ZERO.sub(r", \1", report)
+    fields = [field.strip() for field in _REPORT_SEPARATOR.split(report.rstrip(".;"))]
     return _summary_field(fields[0]) and all(
         _READ_COUNTER.fullmatch(field) or _summary_field(field) for field in fields[1:]
     )

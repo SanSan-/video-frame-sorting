@@ -257,3 +257,32 @@
     поля или явный отказ до публикации. [Проверки заголовков](../../../tests/test_mp4_times.py) охватывают
     границы записи [времени дорожек](../../../frame_sorter/mp4_times.py).
     Условия задают [VID-001 и VID-005](../../specs/video-rebuild/spec.md).
+
+25. **Перенос подготовленного файла и граница подтверждения.**
+    В [проверках транзакций](../../../tests/test_transaction_cleanup.py) тест
+    `test_journal_object_survives_interrupted_transfer` останавливает процесс после переноса записи.
+    `test_rollback_confirmation_protects_restored_set` проверяет исходный JPEG и повторное занятие временных
+    имён при откате и восстановлении. `test_timestamp_after_status_poll` меняет время JPEG после опроса
+    наблюдателя с возвратом значения и без него. В [проверках анализа](../../../tests/test_analysis.py)
+    `test_publish_same_open_object` проверяет обе части плана при создании и замене.
+    Условия задают [REN-003 и REN-004](../../specs/rename-transactions/spec.md)
+    и [ANA-005](../../specs/frame-analysis/spec.md#requirement-ana-005-переносимый-план).
+
+26. **Запись в журнал и выбор аудиодорожки.**
+    В [проверках истории](../../../tests/test_history_integrity.py) тесты
+    `test_open_history_writer_during_check` и `test_history_directory_during_web_copy` меняют байт
+    и возвращают его до закрытия файла. Проверяется отсутствие новой транзакции и MP4, освобождение копии
+    и повтор по [REN-002](../../specs/rename-transactions/spec.md#requirement-ren-002-строгая-проверка)
+    и [WEB-002](../../specs/local-web-workflow/spec.md#requirement-web-002-один-сервис).
+    В [проверках видео](../../../tests/test_video_validation.py) тест
+    `test_mixed_audio_diagnostics_control_attempts_and_publication` сопоставляет число проб и публикацию
+    при раннем конце потока, нулевом счётчике и отдельном сбое чтения
+    по [VID-005](../../specs/video-rebuild/spec.md#requirement-vid-005-аудио-без-перекодирования).
+
+27. **Остановка во время записи статуса.**
+    В [проверках транзакций](../../../tests/test_transaction_cleanup.py) тесты
+    `test_recover_unconfirmed_commit_after_restart` и `test_stop_before_rollback_acknowledgement`
+    останавливают процесс на разных этапах фиксации. Если в журнале Windows стоит `confirmation_pending=1`,
+    записанное значение `completed` ещё означает фазу `verifying`, а `rolled_back` — `rollback_sources`.
+    При нуле или отсутствии признака действует записанный статус. До завершения восстановления
+    приложение блокирует новые операции. Условия задают [REN-003 и REN-004](../../specs/rename-transactions/spec.md).

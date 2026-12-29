@@ -647,7 +647,7 @@ def test_jpeg_snapshot_must_stay_current_until_completion(
             if change == "writing_journal":
                 alter_target()
 
-    check, lstat, replace = renamer._check_target_metadata, Path.lstat, os.replace
+    check, lstat, replace = renamer._check_target_metadata, Path.lstat, io_utils.install_prepared
     pending = False
 
     def late_metadata(root, snapshot):
@@ -662,18 +662,18 @@ def test_jpeg_snapshot_must_stay_current_until_completion(
                 inspection.setattr(Path, "lstat", read_info)
             check(root, snapshot)
 
-    def publish(source, target):
+    def publish(fd, source, target):
         nonlocal pending
         if change == "commit" and pending:
             pending = False
             alter_target()
-            replace(source, target)
+            replace(fd, source, target)
             if os.name == "nt":
                 journal_path = Path(target)
                 with pytest.raises(PermissionError):
                     journal_path.read_bytes()
         else:
-            replace(source, target)
+            replace(fd, source, target)
 
     rollback = renamer._rollback_after_failure
 
@@ -683,7 +683,7 @@ def test_jpeg_snapshot_must_stay_current_until_completion(
 
     monkeypatch.setattr(renamer, "_rollback_after_failure", check_reverted)
     monkeypatch.setattr(renamer, "_check_target_metadata", late_metadata)
-    monkeypatch.setattr(os, "replace", publish)
+    monkeypatch.setattr(io_utils, "install_prepared", publish)
     monkeypatch.setattr(io_utils, "_write_text", change_during_flush)
     monkeypatch.setattr(renamer, "atomic_write_json", change_frame)
     reason = "Набор итоговых JPEG" if change == "extra_jpeg" else "метаданные JPEG"
@@ -1357,6 +1357,8 @@ def test_undo_publication_preserves_competing_csv(
 
     getattr(system, publish).side_effect = occupy
     monkeypatch.setattr(io_utils, "os", system)
+    if posix:
+        monkeypatch.setattr(renamer, "os", system)
     with pytest.raises(TransactionError, match="восстановлены"):
         apply_rename(frame_directory, plan.csv_path)
 
@@ -1364,6 +1366,8 @@ def test_undo_publication_preserves_competing_csv(
     (foreign,) = frame_directory.glob("frame-sort-undo-*")
     assert foreign.read_bytes() == b"other"
     assert not list(frame_directory.glob(".frame-sort-undo-*.tmp"))
+    journal, = io_utils.transaction_journals(frame_directory)
+    assert io_utils.read_artifact_json(journal)["status"] == "rolled_back"
 
 
 def test_occupied_undo_stage_is_never_registered(tmp_path: Path) -> None:

@@ -17,6 +17,7 @@ import numpy as np
 from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 
 from frame_sorter.exceptions import AnalysisCancelledError, ValidationError
+from frame_sorter import io_utils
 from frame_sorter.io_utils import (
     STATE_DIRECTORY_NAME,
     UNDO_VERSION,
@@ -461,14 +462,14 @@ def _publish_plan(
     csv_digest = hashlib.sha256(csv_text.encode("utf-8")).hexdigest()
     csv_info: os.stat_result
 
-    def publish_csv(temporary: Path, target: Path) -> None:
+    def publish_csv(fd: int | None, temporary: Path, target: Path) -> None:
         nonlocal csv_info
-        csv_info = temporary.lstat()
-        _publish_plan_file(sequence.folder, csv_path, temporary, target)
+        csv_info = os.fstat(fd) if fd is not None else temporary.lstat()
+        _publish_plan_file(sequence.folder, csv_path, fd, temporary, target)
 
-    def publish_metadata(temporary: Path, target: Path) -> None:
+    def publish_metadata(fd: int | None, temporary: Path, target: Path) -> None:
         _publish_plan_file(
-            sequence.folder, csv_path, temporary, target, expected_csv=(csv_info, csv_digest),
+            sequence.folder, csv_path, fd, temporary, target, expected_csv=(csv_info, csv_digest),
         )
 
     atomic_write_text(csv_path, csv_text, publish=publish_csv)
@@ -510,7 +511,7 @@ def _publish_plan(
 
 
 def _publish_plan_file(
-    folder: Path, csv_path: Path, temporary: Path, target: Path, *,
+    folder: Path, csv_path: Path, fd: int | None, temporary: Path, target: Path, *,
     expected_csv: tuple[os.stat_result, str] | None = None,
 ) -> None:
     """Проверяет назначение после записи и удерживает соседнее имя до публикации."""
@@ -526,10 +527,7 @@ def _publish_plan_file(
                 info, digest = expected_csv
                 if not os.path.samestat(info, csv_path.lstat()) or file_sha256(csv_path) != digest:
                     raise ValidationError("Перед записью метаданных CSV изменился.")
-            if os.name == "nt" and not target.exists():
-                os.rename(temporary, target)
-            else:
-                os.replace(temporary, target)
+            io_utils.install_prepared(fd, temporary, target, replace=target.exists())
     except OSError as exc:
         raise ValidationError(f"Не удалось опубликовать план {target}: {exc}") from exc
 

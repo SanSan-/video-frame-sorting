@@ -604,17 +604,18 @@ def test_both_plan_replacements_hold_neighbor_until_commit(
     incoming = folder / "outside"
     incoming.write_bytes(b"independent")
     attempts = []
-    rename, replace = io_utils.os.rename, io_utils.os.replace
+    install = io_utils.install_prepared
 
-    def try_move(source, target):
+    def try_move(fd, source, target, *, replace):
+        assert replace is existing
         if target in peer:
             with pytest.raises(PermissionError):
-                replace(incoming, peer[target])
+                io_utils.os.replace(incoming, peer[target])
             attempts.append(target)
-        (replace if existing else rename)(source, target)
+        install(fd, source, target, replace=replace)
 
     with monkeypatch.context() as context:
-        context.setattr(io_utils.os, "replace" if existing else "rename", try_move)
+        context.setattr(io_utils, "install_prepared", try_move)
         analyze_folder(folder)
     assert attempts == [csv_path, metadata]
     assert incoming.read_bytes() == b"independent"
@@ -690,14 +691,16 @@ def test_separate_undo_moves_cannot_lose_the_metadata(
             assert (target.read_bytes() == expected_csv) == same_bytes
             replace(undo, target)
 
-    def finish_move(source, dest):
+    install = io_utils.install_prepared
+
+    def finish_move(fd, source, dest, **options):
         if dest == target_meta:
             replace(meta, dest)
-        replace(source, dest)
+        install(fd, source, dest, **options)
 
     with monkeypatch.context() as context:
         context.setattr(io_utils, "_write_text", move_csv)
-        context.setattr(io_utils.os, "replace", finish_move)
+        context.setattr(io_utils, "install_prepared", finish_move)
         with pytest.raises(ValidationError):
             analyze_folder(folder)
     assert not undo.exists()
@@ -709,3 +712,47 @@ def test_separate_undo_moves_cannot_lose_the_metadata(
     preview_rename(folder, target)
     apply_rename(folder, target)
     assert content_hashes(folder) == original
+
+
+@pytest.mark.skipif(io_utils.os.name != "nt", reason="Перенос подготовленного плана Windows")
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("part", ["csv_path", "metadata_path"])
+def test_publish_same_open_object(
+    frame_directory: Path, monkeypatch: pytest.MonkeyPatch, existing: bool, part: str,
+) -> None:
+    folder = frame_directory
+    other = folder.parent / f"{folder.name}-other"
+    shutil.copytree(folder, other)
+    peer = analyze_folder(other)
+    plan = analyze_folder(folder)
+    target, foreign = getattr(plan, part), getattr(peer, part)
+    assert peer.csv_path.read_bytes() == plan.csv_path.read_bytes()
+    if part == "csv_path":
+        foreign.write_bytes(b"foreign")
+    expected = foreign.read_bytes()
+    if not existing:
+        plan.csv_path.unlink()
+        plan.metadata_path.unlink()
+    install = io_utils.install_prepared
+    attempts = []
+
+    def substitute(fd, source, dest, *, replace):
+        if dest == target:
+            attempts.append(source)
+            try:
+                source.rename(source.with_suffix(".aside"))
+                foreign.rename(source)
+            except PermissionError:
+                pass
+        install(fd, source, dest, replace=replace)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(io_utils, "install_prepared", substitute)
+        result = analyze_folder(folder)
+    assert len(attempts) == 1
+    assert target.read_bytes() != expected
+    assert foreign.read_bytes() == expected
+    assert preview_rename(folder, result.csv_path).plan_id == plan.plan_id
+    repeated = analyze_folder(folder)
+    preview_rename(folder, repeated.csv_path)
+    apply_rename(folder, repeated.csv_path)
